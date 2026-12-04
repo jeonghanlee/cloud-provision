@@ -484,19 +484,26 @@ Application records use:
 app_name schema=1 repo=<url> commit=<40-hex> state=<state> tag=<tag> recorded_at=<UTC>
 ```
 
-`app_ioc_runner` may carry one optional trailing field, and no other record
-may carry any:
+`app_epics` and `app_ioc_runner` may each carry one optional final
+`requested=<ref>` field. Other application records have exactly six fields:
 
 ```
 app_ioc_runner schema=1 repo=<url> commit=<40-hex> state=<state> tag=<tag> recorded_at=<UTC> requested=<ref>
+app_epics schema=1 repo=<url> commit=<40-hex> state=<state> tag=<tag> recorded_at=<UTC> requested=<selector>
 ```
 
-`requested` is written only when the bake was given a version selector, so an
-unpinned bake produces a record byte-identical to the six-field form. It
-records what the caller asked for beside the commit that was resolved, and the
-two may legitimately differ: a ref is intent, while the tag is whatever happens
-to point at the resolved commit. The validator therefore checks its shape —
-present, non-empty, no whitespace — and does not tie it to `tag` or `state`.
+The IOC runner records `requested` when its caller supplies a selector. EPICS
+producers may record the effective release, including the default. Existing
+six-field records remain valid. Requested intent is nonempty and contains no
+whitespace; it need not equal the actual checkout's tag or dirty state.
+
+EPICS repository identities are restricted to
+`https://github.com/jeonghanlee/EPICS-env-distribution` and
+`https://github.com/jeonghanlee/EPICS-env`. Zero-argument validation maps them to
+`/opt/epics` and `/opt/epics-env-src/EPICS-env`, respectively. The existing
+four-argument invocation supplies an explicit retained checkout instead; its
+actual origin, commit, state and tag must still match. The manifest supplies
+neither an executable command nor an unrestricted checkout path.
 
 `state` is `clean-tagged`, `clean-untagged`, or `dirty`. Dirty repository
 suffixes are acceptable for preliminary bakes only; final acceptance
@@ -510,9 +517,39 @@ requires exact clean 40-hex repository identities.
 | `app_con` | Build-time checkout record | Exactly one valid source record |
 | `app_procserv` | Build-time checkout record | Exactly one valid source record |
 | `app_conserver` | Build-time checkout record | Exactly one valid source record |
-| `app_epics` | Retained `/opt/epics` checkout | URL, commit, state, and tag match |
+| `app_epics` | Retained distribution/source checkout or explicit checkout argument | Allowlisted URL, commit, state, and tag match |
 | `app_ioc_runner` | Retained checkout plus `ioc-runner -V` | URL, commit, state, tag, and installed short hash match |
 | `pip3` | Successful `pip3 freeze` | One or more non-empty package lines |
+
+## Effective EPICS selection
+
+The controller requires `ansible-playbook`, `ansible-inventory` and `jq`.
+Supply EPICS inventory variables through the existing `BAKE_INVENTORY` source.
+`epics_env_version` is canonical; `epics_env_tag` is the legacy fallback.
+Conflicting explicit values fail before package/build work. `-r` continues to
+select the IOC runner rather than EPICS.
+
+A prepared ansible checkout contains both
+`roles/epics_release/defaults/main.yml` and
+`playbooks/queries/epics_release.yml`. The real query runs on the controller
+with the bake's ordered inventory sources and exact generated host. Its fresh
+mode-0600 JSON result contains exactly `schema`, `epics_env_version`,
+`acquisition`, `repository` and `checkout_path`. Current IOC runner bakes select
+distribution acquisition. The effective release is stamped into the header
+and passed to the species as both selector names; a custom checkout is passed
+to the real validator. Changed input fingerprints stop assembly.
+
+Legacy checkouts with neither prepared file support their literal default;
+an explicit EPICS selector requires preparation. Partial prepared layouts and
+malformed definitions fail without fallback. Available layout checks precede
+VM creation; exact host resolution follows runtime inventory generation.
+
+The bake prints its private evidence directory under
+`work/tmp/iocrunner-bake.*` on exit. It retains the query, inventory snapshots
+and frozen species variables, while removing the temporary inventory argument.
+Keep this directory with verification evidence. A local fixture suite checks
+its declared parser or transport boundary; native query/species/validator/image
+acceptance requires the separately authorized complete bake.
 
 ## Offline bake checks
 

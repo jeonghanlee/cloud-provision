@@ -10,6 +10,8 @@ declare -g VALIDATOR
 declare -g BAKE
 declare -g WORKSPACE
 declare -g REAL_SSH_KEYGEN
+declare -g REAL_ANSIBLE_PLAYBOOK
+declare -g REAL_MKTEMP
 declare -g TEST_TOTAL=0
 declare -g TEST_PASSED=0
 declare -g TEST_FAILED=0
@@ -20,12 +22,14 @@ TOP="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VALIDATOR="${TOP}/bin/validate_iocrunner_bake.bash"
 BAKE="${TOP}/bin/bake_iocrunner_image.bash"
 REAL_SSH_KEYGEN="$(command -v ssh-keygen)"
-readonly REAL_SSH_KEYGEN
+REAL_ANSIBLE_PLAYBOOK="$(command -v ansible-playbook)"
+REAL_MKTEMP="$(command -v mktemp)"
+readonly REAL_SSH_KEYGEN REAL_ANSIBLE_PLAYBOOK REAL_MKTEMP
 
 function cleanup {
     local rc=$?
     if [[ -n "${WORKSPACE:-}" && -d "${WORKSPACE}" ]]; then
-        if [[ "${rc}" != "0" ]]; then
+        if [[ "${rc}" != "0" || "${KEEP_WORKSPACE:-0}" == 1 ]]; then
             printf "Retained workspace: %s\n" "${WORKSPACE}" >&2
             return "${rc}"
         fi
@@ -392,9 +396,20 @@ function run_validator {
     local epics_checkout="$2"
     local runner_checkout="$3"
     local runner_bin="$4"
+    local receipt
+    local rc=0
 
+    receipt="$(mktemp -d "${WORKSPACE}/validator-call.XXXXXX")"
+    printf '%q ' "${VALIDATOR}" "$@" > "${receipt}/argv"
+    printf '\n' >> "${receipt}/argv"
+    sha256sum -- "${VALIDATOR}" "${manifest}" > "${receipt}/sources.sha256"
     unshare -Ur env GIT_DIR=/nonexistent BASH_ENV=/nonexistent \
-        "${VALIDATOR}" "${manifest}" "${epics_checkout}" "${runner_checkout}" "${runner_bin}"
+        "${VALIDATOR}" "${manifest}" "${epics_checkout}" "${runner_checkout}" "${runner_bin}" \
+        > "${receipt}/stdout" 2> "${receipt}/stderr" || rc=$?
+    printf '%s\n' "${rc}" > "${receipt}/native-status"
+    cat "${receipt}/stdout"
+    cat "${receipt}/stderr" >&2
+    return "${rc}"
 }
 
 function run_validator_tests {
@@ -482,7 +497,7 @@ function run_validator_tests {
 
     sed '/^app_epics /s/$/ requested=1.2.3/' "${manifest}" > "${mutation}"
     chmod 0644 "${mutation}"
-    expect_failure "validator rejects requested on a non-runner record" \
+    expect_success "validator accepts a requested ref on the EPICS record" \
         run_validator "${mutation}" "${epics_checkout}" "${runner_checkout}" "${runner_bin}"
 
     sed '/^app_ioc_runner /s/$/ unexpected=1/' "${manifest}" > "${mutation}"
@@ -494,10 +509,169 @@ function run_validator_tests {
     chmod 0644 "${mutation}"
     expect_failure "validator rejects a second trailing field" \
         run_validator "${mutation}" "${epics_checkout}" "${runner_checkout}" "${runner_bin}"
+
+    run_epics_compatibility_tests "${test_dir}" "${epics_checkout}" \
+        "${runner_checkout}" "${runner_bin}" "${runner_commit}"
+}
+
+function expect_validator_rejection {
+    local name="$1"
+    local reason="$2"
+    local output
+    local rc=0
+    shift 2
+
+    output="$("$@" 2>&1)" || rc=$?
+    if [[ "${rc}" != 0 && "${output}" == *"${reason}"* ]]; then
+        record_pass "${name}"
+    else
+        record_fail "${name}" "status=${rc}; expected ${reason}; actual ${output}"
+    fi
+}
+
+function run_default_source_validator {
+    local root="$1"
+    local manifest="$2"
+    local source_checkout="$3"
+    local runner_checkout="$4"
+    local runner_bin="$5"
+    local rc=0
+
+    mkdir -p "${root}/etc" "${root}/opt/epics-env-src" \
+        "${root}/home/vmadmin/gitsrc" "${root}/usr-local/bin"
+    cp -R -- /etc/alternatives "${root}/etc/alternatives"
+    cp -- "${manifest}" "${root}/etc/iocrunner-bake.manifest"
+    cp -a -- "${source_checkout}" "${root}/opt/epics-env-src/EPICS-env"
+    cp -a -- "${runner_checkout}" "${root}/home/vmadmin/gitsrc/epics-ioc-runner"
+    cp -- "${runner_bin}" "${root}/usr-local/bin/ioc-runner"
+    unshare -Urm /bin/bash -c '
+        set -euo pipefail
+        mount --make-rprivate /
+        mount --bind "$1/etc" /etc
+        mount --bind "$1/opt" /opt
+        mount --bind "$1/home" /home
+        mount --bind "$1/usr-local" /usr/local
+        exec "$2"
+    ' bash "${root}" "${VALIDATOR}" > "${root}/stdout" 2> "${root}/stderr" || rc=$?
+    printf '%s\n' "${rc}" > "${root}/native-status"
+    cat "${root}/stdout"
+    cat "${root}/stderr" >&2
+    return "${rc}"
+}
+
+function run_epics_compatibility_tests {
+    local test_dir="$1"
+    local epics_checkout="$2"
+    local runner_checkout="$3"
+    local runner_bin="$4"
+    local runner_commit="$5"
+    local source_checkout="${test_dir}/source"
+    local custom_checkout="${test_dir}/custom source"
+    local distribution_manifest="${test_dir}/distribution-tagged.manifest"
+    local source_manifest="${test_dir}/source.manifest"
+    local mutation="${test_dir}/epics-mutation.manifest"
+    local source_commit epics_commit
+
+    : > "${mutation}"
+    chmod 0644 "${mutation}"
+    epics_commit="$(git -C "${epics_checkout}" rev-parse HEAD)"
+    git -C "${epics_checkout}" tag 1.5.0
+    write_valid_manifest "${distribution_manifest}" "${epics_commit}" \
+        "${runner_commit}" "${runner_commit}"
+    sed '/^app_epics /s/state=clean-untagged tag=-/state=clean-tagged tag=1.5.0/; /^app_epics /s/$/ requested=release-branch/' \
+        "${distribution_manifest}" > "${mutation}"
+    expect_success "EPICS requested intent may differ from the actual tag" \
+        run_validator "${mutation}" "${epics_checkout}" "${runner_checkout}" "${runner_bin}"
+
+    init_checkout "${source_checkout}" "https://github.com/jeonghanlee/EPICS-env"
+    source_commit="$(git -C "${source_checkout}" rev-parse HEAD)"
+    write_valid_manifest "${source_manifest}" "${source_commit}" "${runner_commit}" "${runner_commit}"
+    sed '/^app_epics /s@EPICS-env-distribution@EPICS-env@' "${source_manifest}" > "${mutation}"
+    cp -- "${mutation}" "${source_manifest}"
+    expect_success "validator accepts a legacy source EPICS record" \
+        run_validator "${source_manifest}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+
+    sed '/^app_epics /s/$/ requested=1.3.0/' "${source_manifest}" > "${mutation}"
+    expect_success "validator accepts source EPICS requested intent" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+
+    sed '/^app_epics /s/$/ requested=/' "${source_manifest}" > "${mutation}"
+    expect_validator_rejection "validator rejects empty EPICS requested intent" "invalid requested ref: app_epics" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+    sed '/^app_epics /s/$/ requested=one two/' "${source_manifest}" > "${mutation}"
+    expect_validator_rejection "validator rejects whitespace in EPICS requested intent" "invalid requested ref: app_epics" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+    sed '/^app_epics /s/$/ unexpected=1/' "${source_manifest}" > "${mutation}"
+    expect_validator_rejection "validator rejects an unknown EPICS trailing field" "unexpected trailing field: app_epics" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+    sed '/^app_epics /s/$/ requested=1.3.0 extra=1/' "${source_manifest}" > "${mutation}"
+    expect_validator_rejection "validator rejects a second EPICS trailing field" "invalid requested ref: app_epics" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+
+    sed '/^app_epics /s@repo=[^ ]*@repo=https://example.invalid/EPICS-env@' "${source_manifest}" > "${mutation}"
+    expect_validator_rejection "validator rejects an unapproved EPICS repository" "unexpected repository identity: app_epics" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+    expect_validator_rejection "validator rejects a source retained-origin mismatch" "retained repository mismatch: app_epics" \
+        run_validator "${source_manifest}" "${epics_checkout}" "${runner_checkout}" "${runner_bin}"
+    sed '/^app_epics /s/commit=[^ ]*/commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/' \
+        "${source_manifest}" > "${mutation}"
+    expect_validator_rejection "validator rejects a source retained-commit mismatch" "retained commit mismatch: app_epics" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+
+    printf '%s\n' untracked > "${source_checkout}/untracked.txt"
+    expect_validator_rejection "validator rejects a source retained-state mismatch" "retained dirty state mismatch: app_epics" \
+        run_validator "${source_manifest}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+    mv -- "${source_checkout}/untracked.txt" "${test_dir}/source-untracked-evidence.txt"
+    sed '/^app_con /s/$/ requested=1.3.0/' "${source_manifest}" > "${mutation}"
+    expect_validator_rejection "validator rejects requested intent on another application" "application record has extra fields: app_con" \
+        run_validator "${mutation}" "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+
+    expect_success "zero-argument validator selects the fixed source checkout" \
+        run_default_source_validator "${test_dir}/default-root" "${source_manifest}" \
+            "${source_checkout}" "${runner_checkout}" "${runner_bin}"
+    cp -a -- "${source_checkout}" "${custom_checkout}"
+    expect_success "four-argument validator uses the custom source checkout" \
+        run_validator "${source_manifest}" "${custom_checkout}" "${runner_checkout}" "${runner_bin}"
+}
+
+function prepare_ansible_context {
+    local root="$1"
+    local layout="$2"
+    local actual="${TOP}/../ansible-provision"
+
+    init_checkout "${root}" "https://github.com/jeonghanlee/ansible-provision"
+    mkdir -p "${root}/roles/epics/defaults" "${root}/inventory"
+    cp -- "${actual}/ansible.cfg" "${root}/ansible.cfg"
+    printf '%s\n' '[rocky8]' '[debian13]' '[iocrunner]' > "${root}/inventory/lab.ini"
+    if [[ "${layout}" == prepared ]]; then
+        mkdir -p "${root}/playbooks/queries" "${root}/roles/epics_build/defaults"
+        cp -- "${actual}/roles/epics/defaults/main.yml" "${root}/roles/epics/defaults/main.yml"
+        cp -- "${actual}/roles/epics_build/defaults/main.yml" "${root}/roles/epics_build/defaults/main.yml"
+        cp -a -- "${actual}/roles/epics_release" "${root}/roles/epics_release"
+        cp -- "${actual}/playbooks/queries/epics_release.yml" "${root}/playbooks/queries/epics_release.yml"
+    else
+        # Legacy-layout data is an outer filesystem fixture, not a substitute
+        # resolver: only the shipped bake reads these literal declarations.
+        printf '%s\n' 'epics_env_version: "1.5.0"' 'epics_base_version: "7.0.10"' \
+            > "${root}/roles/epics/defaults/main.yml"
+    fi
 }
 
 function write_fake_host_commands {
     local fakebin="$1"
+
+    cat > "${fakebin}/mktemp" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+arguments=()
+for argument in "$@"; do
+    case "${argument}" in
+        /tmp/*|/dev/shm/*) arguments+=("${CASE_DIR}/tmp/${argument##*/}") ;;
+        *) arguments+=("${argument}") ;;
+    esac
+done
+exec "${REAL_MKTEMP}" "${arguments[@]}"
+EOF
 
     cat > "${fakebin}/virsh" <<'EOF'
 #!/usr/bin/env bash
@@ -679,6 +853,10 @@ EOF
     cat > "${fakebin}/ansible-playbook" <<'EOF'
 #!/usr/bin/env bash
 set -e
+if [[ "${@: -1}" == */playbooks/queries/epics_release.yml ]]; then
+    printf '%s\n' "$*" >> "${ANSIBLE_QUERY_ARG_LOG}"
+    exec "${REAL_ANSIBLE_PLAYBOOK}" "$@"
+fi
 runtime_inventory=""
 expect_inventory_path=false
 for argument in "$@"; do
@@ -703,13 +881,16 @@ printf "%s\n" "${runtime_inventory}" >> "${RUNTIME_INVENTORY_ARG_LOG}"
 if [[ ! -s "${RUNTIME_INVENTORY_SNAPSHOT}" ]]; then
     cat "${runtime_inventory}" > "${RUNTIME_INVENTORY_SNAPSHOT}"
 fi
-# Every invocation is recorded so a case can assert which run received the
-# version selector. The selector belongs to the species assembly run, the only
-# ansible-playbook invocation the bake makes.
+# Species arguments are recorded separately from real controller queries.
 if [[ -n "${ANSIBLE_ARG_LOG:-}" ]]; then
     printf "%s
 " "$*" >> "${ANSIBLE_ARG_LOG}"
 fi
+for argument in "$@"; do
+    if [[ "${argument}" == @* && -f "${argument#@}" ]]; then
+        cp -- "${argument#@}" "${CASE_DIR}/species-vars.json"
+    fi
+done
 if [[ "$*" != *"species/iocrunner"* ]] || grep -q '^app_con ' "${REMOTE_MANIFEST}" 2>/dev/null; then
     exit 0
 fi
@@ -874,6 +1055,8 @@ function run_promotion_case {
     local epics_commit runner_commit fixture_commit
     local key_type key_body address_suffix
     local rc=0
+    local ansible_dir="${case_dir}/ansible"
+    local layout=legacy
     local -a images=()
 
     case "${os_type}" in
@@ -896,7 +1079,8 @@ function run_promotion_case {
         base_image_name=debian-13-genericcloud-amd64-20260601-2496.qcow2
     fi
 
-    mkdir -p "${fakebin}" "${image_dir}" "${home_dir}/.ssh"
+    mkdir -p "${fakebin}" "${image_dir}" "${home_dir}/.ssh" "${case_dir}/tmp"
+    chmod 0700 "${case_dir}/tmp"
     printf "%s\n" "ssh-ed25519 AAAAC3NzaFixture test" > "${home_dir}/.ssh/id_ed25519.pub"
     read -r key_type key_body _ < "${WORKSPACE}/host-key.pub"
     : > "${home_dir}/.ssh/known_hosts"
@@ -913,9 +1097,41 @@ function run_promotion_case {
     write_runner "${runner_bin}" "${runner_commit:0:7}"
     write_fake_host_commands "${fakebin}"
     prepare_proxy_guest_root "${guest_root}" "${os_type}" "${mode}"
+    case "${mode}" in
+        selection-legacy-default|selection-legacy-override) ;;
+        selection-*) layout=prepared ;;
+    esac
+    if [[ "${mode}" == ethercat-readiness ]]; then
+        ansible_dir="${TOP}/../ansible-provision"
+    else
+        prepare_ansible_context "${ansible_dir}" "${layout}"
+    fi
+    case "${mode}" in
+        selection-canonical)
+            printf '%s\n' '[iocrunner:vars]' 'epics_env_version=1.3.0' \
+                'path_epics_local=/opt/epics-custom' >> "${ansible_dir}/inventory/lab.ini" ;;
+        selection-legacy|selection-legacy-override)
+            printf '%s\n' '[iocrunner:vars]' 'epics_env_tag=1.3.0' >> "${ansible_dir}/inventory/lab.ini" ;;
+        selection-equal)
+            printf '%s\n' '[iocrunner:vars]' 'epics_env_version=1.3.0' \
+                'epics_env_tag=1.3.0' >> "${ansible_dir}/inventory/lab.ini" ;;
+        selection-conflict)
+            printf '%s\n' '[iocrunner:vars]' 'epics_env_version=1.3.0' \
+                'epics_env_tag=1.5.0' >> "${ansible_dir}/inventory/lab.ini" ;;
+        selection-malformed)
+            printf '%s\n' '_epics_env_default_version: ""' \
+                'epics_env_version: "{{ epics_env_tag | default(_epics_env_default_version) }}"' \
+                > "${ansible_dir}/roles/epics_release/defaults/main.yml" ;;
+        selection-missing-query)
+            mv -- "${ansible_dir}/playbooks/queries/epics_release.yml" \
+                "${ansible_dir}/playbooks/queries/epics_release.unavailable" ;;
+    esac
 
     local -a bake_env=(
         "REAL_SSH_KEYGEN=${REAL_SSH_KEYGEN}"
+        "REAL_ANSIBLE_PLAYBOOK=${REAL_ANSIBLE_PLAYBOOK}"
+        "REAL_MKTEMP=${REAL_MKTEMP}"
+        "ANSIBLE_QUERY_ARG_LOG=${case_dir}/query-args.log"
         "ANSIBLE_ARG_LOG=${case_dir}/ansible-args.log"
         "RUNTIME_INVENTORY_ARG_LOG=${case_dir}/runtime-inventory-args.log"
         "RUNTIME_INVENTORY_SNAPSHOT=${case_dir}/runtime-inventory.ini"
@@ -942,13 +1158,14 @@ function run_promotion_case {
         "REAL_VALIDATOR=${VALIDATOR}"
         "PATH=${fakebin}:${PATH}"
         "HOME=${home_dir}"
+        "TMPDIR=${case_dir}/tmp"
         "USER=$(id -un)"
         "REQUIRED_GROUP=$(id -gn)"
         "VM_WAIT_SHUTDOWN_INTERVAL_SECONDS=7"
     )
     local -a bake_command=(
         "${BAKE}" -o "${os_type}" -d "${image_dir}" \
-        -a "${TOP}/../ansible-provision"
+        -a "${ansible_dir}"
     )
     if [[ "${mode}" == ethercat-readiness ]]; then
         bake_command[0]="${TOP}/bin/bake_ethercat_image.bash"
@@ -959,6 +1176,12 @@ function run_promotion_case {
     fi
     env "${bake_env[@]}" "${bake_command[@]}" \
         > "${case_dir}/output.txt" 2>&1 || rc=$?
+    printf '%s\n' "${rc}" > "${case_dir}/native-status"
+
+    if [[ "${mode}" == selection-* ]]; then
+        assert_selection_case "${mode}" "${case_dir}" "${rc}"
+        return 0
+    fi
 
     if [[ "${mode}" == ethercat-readiness ]]; then
         expect_equal "EtherCAT reaches the post-readiness SSH boundary" 43 "${rc}"
@@ -1227,9 +1450,9 @@ function run_promotion_case {
             | grep -c -v 'species/iocrunner' || true)"
         if [[ -z "${CASE_RUNNER_REF:-}" ]]; then
             if ! grep -q 'ioc_runner_version' "${arg_log}" 2>/dev/null; then
-                record_pass "${mode} unset selector adds no extra vars"
+                record_pass "${mode} unset runner selector adds no runner pin"
             else
-                record_fail "${mode} unset selector adds no extra vars" \
+                record_fail "${mode} unset runner selector adds no runner pin" \
                     "$(grep 'ioc_runner_version' "${arg_log}" | head -1)"
             fi
         else
@@ -1341,7 +1564,121 @@ function run_ref_guard_tests {
         -o rocky8 -r "one two" -d /nonexistent
 }
 
-WORKSPACE="$(mktemp -d /tmp/iocrunner-bake-provenance-test.XXXXXX)"
+function assert_selection_case {
+    local mode="$1"
+    local case_dir="$2"
+    local rc="$3"
+    local version=1.5.0
+    local checkout=/opt/epics
+    local reason=""
+    local query_count=0
+    local want_query=1
+    local species_count=0
+    local evidence=""
+    local -a images=()
+
+    case "${mode}" in
+        selection-legacy-default) want_query=0 ;;
+        selection-new-default) ;;
+        selection-canonical) version=1.3.0; checkout=/opt/epics-custom ;;
+        selection-legacy|selection-equal) version=1.3.0 ;;
+        selection-conflict) reason='must agree when both are supplied' ;;
+        selection-malformed) reason='invalid common EPICS default definition'; want_query=0 ;;
+        selection-missing-query) reason='prepared EPICS layout requires its common defaults and query'; want_query=0 ;;
+        selection-legacy-override) reason='legacy EPICS overrides require resolver/query preparation'; want_query=0 ;;
+        *) record_fail "${mode} has a declared contract" "unknown selection case"; return 0 ;;
+    esac
+    if [[ -s "${case_dir}/query-args.log" ]]; then
+        query_count="$(wc -l < "${case_dir}/query-args.log")"
+    fi
+    if [[ -s "${case_dir}/ansible-args.log" ]]; then
+        species_count="$(grep -c 'species/iocrunner' "${case_dir}/ansible-args.log" || true)"
+    fi
+    expect_equal "${mode} real query invocation count" "${want_query}" "${query_count}"
+
+    if [[ -n "${reason}" ]]; then
+        if [[ "${rc}" != 0 ]] && grep -Fq -- "${reason}" "${case_dir}/output.txt"; then
+            record_pass "${mode} refuses for its declared reason"
+        else
+            record_fail "${mode} refuses for its declared reason" \
+                "status=${rc}; expected ${reason}; see ${case_dir}/output.txt"
+        fi
+        expect_equal "${mode} does not run the species" 0 "${species_count}"
+        shopt -s nullglob
+        images=("${case_dir}/images"/iocrunner-*.qcow2)
+        shopt -u nullglob
+        expect_equal "${mode} publishes no image" 0 "${#images[@]}"
+        if [[ "${mode}" == selection-malformed || "${mode}" == selection-missing-query ]]; then
+            if [[ ! -e "${case_dir}/domain.state" ]]; then
+                record_pass "${mode} refuses before VM creation"
+            else
+                record_fail "${mode} refuses before VM creation" "fixture VM state exists"
+            fi
+        fi
+        return 0
+    fi
+
+    expect_equal "${mode} public bake native status" 0 "${rc}"
+    expect_equal "${mode} runs the species once" 1 "${species_count}"
+    if [[ -s "${case_dir}/species-vars.json" ]] && \
+       jq -e --arg version "${version}" --arg checkout "${checkout}" \
+           '.epics_env_version == $version and .epics_env_tag == $version and
+            .path_epics_local == $checkout and
+            .repo_epics == "https://github.com/jeonghanlee/EPICS-env-distribution"' \
+           "${case_dir}/species-vars.json" >/dev/null; then
+        record_pass "${mode} freezes the effective species inputs"
+    else
+        record_fail "${mode} freezes the effective species inputs" "missing or incorrect species variables"
+    fi
+    if [[ -s "${case_dir}/remote.manifest" ]] && \
+       grep -Fxq "epics_env_version ${version}" "${case_dir}/remote.manifest"; then
+        record_pass "${mode} stamps the effective header selector"
+    else
+        record_fail "${mode} stamps the effective header selector" "header does not contain ${version}"
+    fi
+    if [[ "${want_query}" == 1 ]]; then
+        evidence="$(awk -F': ' '/^Bake evidence retained:/ {print $2}' "${case_dir}/output.txt")"
+        if [[ -n "${evidence}" && -s "${evidence}/epics-release.json" ]] && \
+           [[ "$(stat -c %a -- "${evidence}/epics-release.json")" == 600 ]] && \
+           jq -e --arg version "${version}" --arg checkout "${checkout}" \
+               'keys == ["acquisition", "checkout_path", "epics_env_version", "repository", "schema"] and
+                .schema == 1 and .acquisition == "distribution" and
+                .epics_env_version == $version and .checkout_path == $checkout and
+                .repository == "https://github.com/jeonghanlee/EPICS-env-distribution"' \
+               "${evidence}/epics-release.json" >/dev/null; then
+            record_pass "${mode} retains the real five-key private query result"
+        else
+            record_fail "${mode} retains the real five-key private query result" "missing or incorrect native query evidence"
+        fi
+        if grep -q ioc_runner_version "${case_dir}/query-args.log"; then
+            record_fail "${mode} keeps the runner pin out of the query" "runner pin reached the query"
+        else
+            record_pass "${mode} keeps the runner pin out of the query"
+        fi
+    fi
+    if [[ "${checkout}" != /opt/epics ]]; then
+        if grep -Fq -- "/etc/iocrunner-bake.manifest ${checkout} " "${case_dir}/ssh-args.log"; then
+            record_pass "${mode} passes the effective custom checkout to validation"
+        else
+            record_fail "${mode} passes the effective custom checkout to validation" "custom checkout missing from SSH arguments"
+        fi
+    fi
+}
+
+function run_selection_tests {
+    run_promotion_case selection-legacy-default rocky8
+    run_promotion_case selection-new-default rocky8
+    CASE_RUNNER_REF=1.2.3 run_promotion_case selection-canonical rocky8
+    run_promotion_case selection-legacy rocky8
+    run_promotion_case selection-equal rocky8
+    run_promotion_case selection-conflict rocky8
+    run_promotion_case selection-malformed rocky8
+    run_promotion_case selection-missing-query rocky8
+    run_promotion_case selection-legacy-override rocky8
+}
+
+mkdir -p -- "${TOP}/work/tmp"
+WORKSPACE="$(mktemp -d "${TOP}/work/tmp/iocrunner-bake-provenance-test.XXXXXX")"
 "${REAL_SSH_KEYGEN}" -q -t ed25519 -N '' -f "${WORKSPACE}/host-key"
 
 case "${1:-all}" in
@@ -1356,6 +1693,9 @@ case "${1:-all}" in
         run_promotion_case publish-clean rocky8
         run_promotion_case publish-repeat rocky8
         CASE_RUNNER_REF=1.2.3 run_promotion_case publish-pinned rocky8
+        ;;
+    selection)
+        run_selection_tests
         ;;
     seed-omission)
         run_promotion_case seed-argument-omission rocky8
@@ -1372,6 +1712,7 @@ case "${1:-all}" in
         ;;
     all)
         run_validator_tests
+        run_selection_tests
         run_ref_guard_tests
         run_promotion_case ethercat-readiness debian13
         run_promotion_case seal-case debian13
@@ -1389,7 +1730,7 @@ case "${1:-all}" in
         done
         ;;
     *)
-        printf "Usage: %s [validator|promotion|seed-omission|seal-case|all]\n" \
+        printf "Usage: %s [validator|promotion|selection|seed-omission|seal-case|all]\n" \
             "$(basename "$0")" >&2
         exit 2
         ;;

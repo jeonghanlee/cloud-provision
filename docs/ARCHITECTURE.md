@@ -486,19 +486,26 @@ one or more `pip3` records. Application records use:
 app_name schema=1 repo=<url> commit=<40-hex> state=<state> tag=<tag> recorded_at=<UTC>
 ```
 
-`app_ioc_runner` may carry one optional trailing field, and no other record
-may carry any:
+`app_epics` and `app_ioc_runner` may each carry one optional final
+`requested=<ref>` field. Other application records have exactly six fields:
 
 ```
 app_ioc_runner schema=1 repo=<url> commit=<40-hex> state=<state> tag=<tag> recorded_at=<UTC> requested=<ref>
+app_epics schema=1 repo=<url> commit=<40-hex> state=<state> tag=<tag> recorded_at=<UTC> requested=<selector>
 ```
 
-`requested` is written only when the bake was given a version selector, so an
-unpinned bake produces a record byte-identical to the six-field form. It
-records what the caller asked for beside the commit that was resolved, and the
-two may legitimately differ: a ref is intent, while the tag is whatever happens
-to point at the resolved commit. The validator therefore checks its shape —
-present, non-empty, no whitespace — and does not tie it to `tag` or `state`.
+The IOC runner records `requested` when its caller supplies a selector. EPICS
+producers may record the effective release, including the default. Existing
+six-field records remain valid. Requested intent is nonempty and contains no
+whitespace; it need not equal the actual checkout's tag or dirty state.
+
+EPICS repository identities are restricted to
+`https://github.com/jeonghanlee/EPICS-env-distribution` and
+`https://github.com/jeonghanlee/EPICS-env`. Zero-argument validation maps them to
+`/opt/epics` and `/opt/epics-env-src/EPICS-env`, respectively. The existing
+four-argument invocation supplies an explicit retained checkout instead; its
+actual origin, commit, state and tag must still match. The manifest supplies
+neither an executable command nor an unrestricted checkout path.
 
 Allowed application states are `clean-tagged`, `clean-untagged`, and
 `dirty`. Final release acceptance requires clean 40-hex repository
@@ -519,13 +526,36 @@ calling the real validator before publication.
 | `app_con` | Build-time source record | Exactly one valid record is required |
 | `app_procserv` | Build-time source record | Exactly one valid record is required |
 | `app_conserver` | Build-time source record | Exactly one valid record is required |
-| `app_epics` | Retained `/opt/epics` Git checkout | Repository URL, commit, dirty state, and tag match the record |
+| `app_epics` | Retained distribution or source Git checkout, or the explicit checkout argument | Allowlisted repository URL, commit, dirty state, and tag match the record |
 | `app_ioc_runner` | Retained runner checkout and installed `ioc-runner -V` | Repository identity matches the checkout and installed short hash |
 | `pip3` | In-image `pip3 freeze` output | One or more non-empty package lines are required |
 
 The build-time records cover tools whose source trees are removed after
 installation. Retained-source records are checked against the live checkout
 that remains in the image.
+
+**Effective EPICS input.** A prepared ansible-provision checkout provides
+`roles/epics_release/defaults/main.yml` and
+`playbooks/queries/epics_release.yml` together. The bake invokes the real
+controller query after generating runtime inventory and before package/build
+work, using the same ordered inventories and selected host as its distribution
+species. Its exact five-key JSON result selects the header release and retained
+checkout. Frozen extra variables pass the same release as `epics_env_version`
+and `epics_env_tag`, together with the selected repository/path. A source and
+inventory fingerprint refuses changed inputs before assembly. `-r` remains the
+IOC runner pin; Base selection is unchanged.
+
+Known legacy layouts support their literal default only; an explicit EPICS
+selector requires preparation. A malformed common definition or a partial new
+layout is an error and never causes fallback. Checks that can use available
+layout data run before VM creation; host-dependent resolution follows runtime
+inventory creation. Historical bake headers are not rewritten by standalone
+role application, and an absent manifest cannot establish recorded provenance.
+
+The controller requires `ansible-inventory` and `jq` as well as
+`ansible-playbook`. Query output must be a fresh, regular, owner-held mode-0600
+file. Private inputs and results remain below `work/tmp/iocrunner-bake.*` for
+inspection; the temporary inventory argument is removed on exit.
 
 **Consumption.** The baked image is selected by the
 `<os>-iocrunner`, `<os>-iocrunner-nfs`, or `debian13-ethercat` branch of

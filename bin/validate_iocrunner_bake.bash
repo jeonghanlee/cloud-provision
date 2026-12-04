@@ -21,6 +21,9 @@ export LC_ALL=C
 
 declare -g MANIFEST="/etc/iocrunner-bake.manifest"
 declare -g EPICS_CHECKOUT="/opt/epics"
+readonly EPICS_SOURCE_REPO="https://github.com/jeonghanlee/EPICS-env"
+readonly EPICS_SOURCE_CHECKOUT="/opt/epics-env-src/EPICS-env"
+declare -g EPICS_CHECKOUT_GIVEN=false
 declare -g RUNNER_CHECKOUT="/home/vmadmin/gitsrc/epics-ioc-runner"
 declare -g RUNNER_BIN="/usr/local/bin/ioc-runner"
 readonly MANIFEST_HEADER="# iocrunner golden bake manifest"
@@ -82,13 +85,13 @@ function parse_app_record {
 
     read -r app_name schema repo commit state tag recorded_at extra <<< "${line}"
 
-    # Exactly one optional trailing field is allowed, only on app_ioc_runner,
-    # only spelled requested=<ref>. It records what the caller asked for beside
+    # EPICS and IOC runner allow one optional requested=<ref> field. It records
+    # what the caller asked for beside
     # the commit that was resolved, and the two may legitimately differ: a ref
     # is intent, and the tag that happens to point at the resolved commit is
     # not. So it is checked for shape only and is not tied to tag or state.
     if [[ -n "${extra:-}" ]]; then
-        [[ "${app_name}" == "app_ioc_runner" ]] \
+        [[ "${app_name}" == "app_ioc_runner" || "${app_name}" == "app_epics" ]] \
             || die "application record has extra fields: ${app_name}"
         [[ "${extra}" == requested=* ]] \
             || die "unexpected trailing field: ${app_name}"
@@ -109,7 +112,8 @@ function parse_app_record {
     tag="${tag#tag=}"
     recorded_at="${recorded_at#recorded_at=}"
 
-    [[ "${repo}" == "${EXPECTED_REPOS["${app_name}"]}" ]] \
+    [[ "${repo}" == "${EXPECTED_REPOS["${app_name}"]}" ||
+       ( "${app_name}" == "app_epics" && "${repo}" == "${EPICS_SOURCE_REPO}" ) ]] \
         || die "unexpected repository identity: ${app_name}"
     [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] \
         || die "invalid application commit: ${app_name}"
@@ -186,6 +190,7 @@ function compare_checkout {
 if [[ "$#" == "4" ]]; then
     MANIFEST="$1"
     EPICS_CHECKOUT="$2"
+    EPICS_CHECKOUT_GIVEN=true
     RUNNER_CHECKOUT="$3"
     RUNNER_BIN="$4"
 elif [[ "$#" != "0" ]]; then
@@ -285,6 +290,10 @@ done
 
 [[ "${PIP_COUNT}" -gt "0" ]] || die "manifest contains no pip provenance"
 
+if [[ "${EPICS_CHECKOUT_GIVEN}" == false &&
+      "${APP_REPO[app_epics]}" == "${EPICS_SOURCE_REPO}" ]]; then
+    EPICS_CHECKOUT="${EPICS_SOURCE_CHECKOUT}"
+fi
 compare_checkout app_epics "${EPICS_CHECKOUT}"
 compare_checkout app_ioc_runner "${RUNNER_CHECKOUT}"
 

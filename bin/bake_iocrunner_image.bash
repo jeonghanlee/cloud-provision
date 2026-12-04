@@ -34,6 +34,14 @@ declare -g OUTPUT_TEMP_CREATED=false
 declare -g SIDECAR_TEMP_CREATED=false
 declare -g SEALED_VM_NAME=""
 declare -g SEALED_SOURCE_DISK=""
+declare -g BAKE_WORKSPACE=""
+declare -g EPICS_LAYOUT="legacy"
+declare -g EPICS_QUERY=""
+declare -g BAKE_EPICS_CHECKOUT="/opt/epics"
+declare -g EPICS_INPUTS_HASH=""
+declare -g EPICS_ENV_VERSION=""
+declare -ag SPECIES_EXTRA_VARS=()
+readonly EPICS_DISTRIBUTION_REPO="https://github.com/jeonghanlee/EPICS-env-distribution"
 
 # Connection multiplexing is refused for every ssh this bake makes. An operator
 # ssh_config that sets ControlMaster/ControlPath under Host * names its socket
@@ -116,11 +124,14 @@ function cleanup_output_temps {
         rm -f -- "${SIDECAR_TEMP}"
     fi
     report_build_vm_on_failure "${rc}"
+    if [[ -n "${BAKE_WORKSPACE}" ]]; then
+        printf 'Bake evidence retained: %s\n' "${BAKE_WORKSPACE}"
+    fi
     return "${rc}"
 }
 
 function write_runtime_inventory {
-    RUNTIME_INVENTORY="$(mktemp /tmp/cloud-provision-ansible-inventory.XXXXXX)" \
+    RUNTIME_INVENTORY="$(mktemp "${BAKE_WORKSPACE}/inventory.XXXXXX")" \
         || die "failed to create runtime inventory"
     if ! "${INVENTORY_GENERATOR}" \
         --vm-name "${VM_NAME}" \
@@ -133,6 +144,145 @@ function write_runtime_inventory {
         die "failed to generate runtime inventory"
     fi
     [[ -s "${RUNTIME_INVENTORY}" ]] || die "runtime inventory is empty"
+    cp -- "${RUNTIME_INVENTORY}" "${BAKE_WORKSPACE}/runtime-inventory.ini"
+}
+
+function read_epics_literal {
+    local source="$1"
+    local key="$2"
+
+    awk -v key="${key}:" '
+        $1 == key {
+            count++
+            value = $2
+            if (NF != 2) invalid = 1
+            if (value ~ /^"/) {
+                if (value !~ /^"[^"[:space:]]+"$/) invalid = 1
+            } else if (value !~ /^[A-Za-z0-9._\/-]+$/) invalid = 1
+            gsub(/^"|"$/, "", value)
+        }
+        END {
+            if (count != 1 || invalid || value == "") exit 1
+            print value
+        }
+    ' "${source}"
+}
+
+function validate_epics_layout {
+    local defaults="${ANSIBLE_DIR}/roles/epics_release/defaults/main.yml"
+
+    EPICS_QUERY="${ANSIBLE_DIR}/playbooks/queries/epics_release.yml"
+    if [[ -e "${defaults}" || -L "${defaults}" || -e "${EPICS_QUERY}" || -L "${EPICS_QUERY}" ]]; then
+        [[ -s "${defaults}" && ! -L "${defaults}" &&
+           -s "${EPICS_QUERY}" && ! -L "${EPICS_QUERY}" ]] \
+            || die "prepared EPICS layout requires its common defaults and query"
+        EPICS_ENV_VERSION="$(read_epics_literal "${defaults}" _epics_env_default_version)" \
+            || die "invalid common EPICS default definition"
+        EPICS_LAYOUT="prepared"
+    else
+        EPICS_ENV_VERSION="$(read_epics_literal \
+            "${ANSIBLE_DIR}/roles/epics/defaults/main.yml" epics_env_version)" \
+            || die "legacy EPICS default is missing or malformed"
+    fi
+}
+
+function snapshot_epics_inventory {
+    local destination="$1"
+
+    (cd "${ANSIBLE_DIR}" && ansible-inventory -i "${INVENTORY_PATH}" \
+        -i "${RUNTIME_INVENTORY}" --host "${VM_NAME}") > "${destination}"
+    jq -e 'type == "object"' "${destination}" >/dev/null \
+        || die "effective EPICS inventory is not an object"
+}
+
+function epics_inputs_hash {
+    local inventory_snapshot="$1"
+    local relative_path
+
+    {
+        git -C "${ANSIBLE_DIR}" rev-parse --verify HEAD || return 1
+        git -C "${ANSIBLE_DIR}" ls-files -z --cached --others --exclude-standard \
+            | LC_ALL=C sort -z \
+            | while IFS= read -r -d '' relative_path; do
+                if [[ -f "${ANSIBLE_DIR}/${relative_path}" ]]; then
+                    sha256sum -- "${ANSIBLE_DIR}/${relative_path}" || return 1
+                else
+                    printf 'missing %s\n' "${relative_path}"
+                fi
+            done || return 1
+        sha256sum -- "${INVENTORY_PATH}" "${RUNTIME_INVENTORY}" || return 1
+        jq -S -c . "${inventory_snapshot}" || return 1
+    } | sha256sum
+}
+
+function resolve_epics_selection {
+    local inventory_snapshot="${BAKE_WORKSPACE}/inventory-before.json"
+    local query_vars="${BAKE_WORKSPACE}/query-vars.json"
+    local query_result="${BAKE_WORKSPACE}/epics-release.json"
+    local validated="${BAKE_WORKSPACE}/epics-release-validated.json"
+    local species_vars="${BAKE_WORKSPACE}/species-vars.json"
+
+    snapshot_epics_inventory "${inventory_snapshot}"
+    EPICS_INPUTS_HASH="$(epics_inputs_hash "${inventory_snapshot}")" \
+        || die "failed to freeze EPICS selector inputs"
+    if [[ "${EPICS_LAYOUT}" == legacy ]]; then
+        jq -e 'has("epics_env_version") or has("epics_env_tag")' \
+            "${inventory_snapshot}" >/dev/null &&
+            die "legacy EPICS overrides require resolver/query preparation"
+        BAKE_EPICS_CHECKOUT="$(jq -er '.path_epics_local // "/opt/epics"' "${inventory_snapshot}")"
+    else
+        [[ ! -e "${query_result}" && ! -L "${query_result}" ]] \
+            || die "EPICS query output already exists"
+        jq -n --arg output "${query_result}" \
+            '{epics_release_acquisition: "distribution", epics_release_output_path: $output}' \
+            > "${query_vars}"
+        (cd "${ANSIBLE_DIR}" && ansible-playbook -i "${INVENTORY_PATH}" \
+            -i "${RUNTIME_INVENTORY}" --limit "${VM_NAME}" \
+            -e "@${query_vars}" "${EPICS_QUERY}")
+        [[ -s "${query_result}" && -f "${query_result}" && ! -L "${query_result}" &&
+           "$(stat -c '%a:%u' -- "${query_result}")" == "600:$(id -u)" ]] \
+            || die "EPICS query output is missing or unsafe"
+        # Streaming retains duplicate keys, so exactly five scalar entries
+        # establish the complete result shape before normal object access.
+        jq --stream --slurp --exit-status '
+            [.[] | select(length == 2)] as $entries
+            | select(($entries | length) == 5)
+            | select(all($entries[]; (.[0] | length) == 1))
+            | select(($entries | map(.[0][0]) | sort) ==
+                ["acquisition", "checkout_path", "epics_env_version", "repository", "schema"])
+            | reduce $entries[] as $entry ({}; .[$entry[0][0]] = $entry[1])
+            | select(.schema == 1 and .acquisition == "distribution")
+            | select(all(.epics_env_version, .acquisition, .repository, .checkout_path;
+                type == "string" and length > 0 and (test("[[:cntrl:]]") | not)))
+            | select(.epics_env_version | test("\\s") | not)
+        ' "${query_result}" > "${validated}" \
+            || die "EPICS query output is malformed"
+        EPICS_ENV_VERSION="$(jq -r .epics_env_version "${validated}")"
+        BAKE_EPICS_CHECKOUT="$(jq -r .checkout_path "${validated}")"
+        [[ "$(jq -r .repository "${validated}")" == "${EPICS_DISTRIBUTION_REPO}" ]] \
+            || die "unexpected EPICS query repository"
+    fi
+    [[ "${BAKE_EPICS_CHECKOUT}" == /* && "${BAKE_EPICS_CHECKOUT}" != *[$'\t\r\n']* ]] \
+        || die "invalid EPICS checkout path"
+    jq -n --arg selector "${EPICS_ENV_VERSION}" --arg checkout "${BAKE_EPICS_CHECKOUT}" \
+        --arg repository "${EPICS_DISTRIBUTION_REPO}" \
+        '{epics_env_version: $selector, epics_env_tag: $selector,
+          path_epics_local: $checkout, repo_epics: $repository}' > "${species_vars}"
+    SPECIES_EXTRA_VARS=(-e "@${species_vars}")
+    if [[ -n "${IOC_RUNNER_VERSION}" ]]; then
+        SPECIES_EXTRA_VARS+=(-e "ioc_runner_version=${IOC_RUNNER_VERSION}")
+    fi
+}
+
+function verify_epics_inputs {
+    local snapshot="${BAKE_WORKSPACE}/inventory-after.json"
+    local actual_hash
+
+    snapshot_epics_inventory "${snapshot}"
+    actual_hash="$(epics_inputs_hash "${snapshot}")" \
+        || die "failed to recheck EPICS selector inputs"
+    [[ "${actual_hash}" == "${EPICS_INPUTS_HASH}" ]] \
+        || die "EPICS selector inputs changed after resolution"
 }
 
 function repository_identity {
@@ -265,8 +415,8 @@ case "${FLAVOR}" in
     *) die "-f must be iocrunner or iocrunner-nfs (got: ${FLAVOR})" ;;
 esac
 
-for command_name in ansible-playbook awk du git mktemp mv qemu-img realpath sed \
-                    sha256sum ssh ssh-keygen virsh; do
+for command_name in ansible-playbook ansible-inventory awk cp du git id jq mkdir mktemp mv qemu-img realpath sed \
+                    sha256sum sort ssh ssh-keygen stat virsh; do
     require_command "${command_name}"
 done
 
@@ -344,6 +494,10 @@ trap 'exit 1' HUP INT TERM
 [[ ! -e "${SIDECAR_TEMP}" && ! -L "${SIDECAR_TEMP}" ]] \
     || die "temporary sidecar already exists: ${SIDECAR_TEMP}"
 
+validate_epics_layout
+mkdir -p -- "${SC_TOP}/work/tmp"
+BAKE_WORKSPACE="$(mktemp -d "${SC_TOP}/work/tmp/iocrunner-bake.XXXXXX")"
+
 printf "%s\n" "------------------------------------------------------------"
 printf "Bake: IOC runner image\n"
 printf "  OS Type    : %s\n" "${OS_TYPE}"
@@ -371,7 +525,6 @@ declare -g BASE_NAME
 declare -g BASE_DIGEST
 declare -g CLOUD_HEAD
 declare -g ANSIBLE_HEAD
-declare -g EPICS_ENV_VERSION
 declare -g EPICS_BASE_VERSION
 
 [[ -f "${SOURCE_DISK}" ]] || die "source disk missing: ${SOURCE_DISK}"
@@ -383,8 +536,7 @@ BASE_DIGEST="$(sha256sum "${IMAGE_DIR}/${BASE_NAME}")"
 BASE_DIGEST="${BASE_DIGEST%% *}"
 CLOUD_HEAD="$(repository_identity "${SC_TOP}")"
 ANSIBLE_HEAD="$(repository_identity "${ANSIBLE_DIR}")"
-EPICS_ENV_VERSION="$(awk '$1 == "epics_env_version:" {gsub(/"/, "", $2); print $2; exit}' \
-    "${ANSIBLE_DIR}/roles/epics/defaults/main.yml")"
+resolve_epics_selection
 EPICS_BASE_VERSION="$(awk '$1 == "epics_base_version:" {gsub(/"/, "", $2); print $2; exit}' \
     "${ANSIBLE_DIR}/roles/epics/defaults/main.yml")"
 [[ -n "${EPICS_ENV_VERSION}" && -n "${EPICS_BASE_VERSION}" ]] \
@@ -395,23 +547,26 @@ stamp_manifest_header "${BAKE_DATE}" "${CLOUD_HEAD}" "${ANSIBLE_HEAD}" \
 printf "  base image: %s sha256=%s [OK]\n" "${BASE_NAME}" "${BASE_DIGEST}"
 
 printf "\nStep 4/8: Apply the %s species assembly on %s\n" "${FLAVOR}" "${VM_NAME}"
-# The runner version selector goes to the assembly run; the pin stays
-# deliberately narrow, and the assembly is the only ansible-playbook invocation.
-if [[ -n "${IOC_RUNNER_VERSION}" ]]; then
-    (cd "${ANSIBLE_DIR}" && ansible-playbook -i "${INVENTORY_PATH}" \
-        -i "${RUNTIME_INVENTORY}" --limit "${VM_NAME}" \
-        -e ioc_runner_version="${IOC_RUNNER_VERSION}" "${ASSEMBLY}")
-else
-    (cd "${ANSIBLE_DIR}" && ansible-playbook -i "${INVENTORY_PATH}" \
-        -i "${RUNTIME_INVENTORY}" --limit "${VM_NAME}" "${ASSEMBLY}")
-fi
+# The query validates original precedence; frozen extra variables bind the
+# real species to that result while keeping the runner pin species-only.
+verify_epics_inputs
+(cd "${ANSIBLE_DIR}" && ansible-playbook -i "${INVENTORY_PATH}" \
+    -i "${RUNTIME_INVENTORY}" --limit "${VM_NAME}" \
+    "${SPECIES_EXTRA_VARS[@]}" "${ASSEMBLY}")
 
 printf "\nStep 5/8: Finalize provenance\n"
 append_pip_provenance
 printf "  manifest provenance complete [OK]\n"
 
 printf "\nStep 6/8: Validate provenance and extract the sidecar\n"
-ssh "${SSH_OPTIONS[@]}" "vmadmin@${VM_IP}" 'sudo /bin/bash -p -s' < "${VALIDATOR}"
+if [[ "${BAKE_EPICS_CHECKOUT}" == /opt/epics ]]; then
+    ssh "${SSH_OPTIONS[@]}" "vmadmin@${VM_IP}" 'sudo /bin/bash -p -s' < "${VALIDATOR}"
+else
+    printf -v validator_command 'sudo /bin/bash -p -s -- %q %q %q %q' \
+        /etc/iocrunner-bake.manifest "${BAKE_EPICS_CHECKOUT}" \
+        /home/vmadmin/gitsrc/epics-ioc-runner /usr/local/bin/ioc-runner
+    ssh "${SSH_OPTIONS[@]}" "vmadmin@${VM_IP}" "${validator_command}" < "${VALIDATOR}"
+fi
 printf "  validator accepted the manifest [OK]\n"
 
 SIDECAR_TEMP_CREATED=true
