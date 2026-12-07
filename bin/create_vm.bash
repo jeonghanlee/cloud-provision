@@ -15,6 +15,7 @@ SC_TOP="$(realpath "${SC_TOP}")"
 source "${SC_TOP}/bin/image_workflow.bash"
 source "${SC_TOP}/bin/proxy_contract.bash"
 source "${SC_TOP}/bin/vm_network.bash"
+source "${SC_TOP}/bin/vm_record.bash"
 
 # --- Global Configuration ---
 declare -g VM_PREFIX="lab"
@@ -101,6 +102,9 @@ declare -g DO_STATUS=false
 declare -g DO_STOP=false
 declare -g DO_FRESH=false
 declare -g DO_REFRESH_HOST_KEY=false
+declare -g DO_RECORD_EVENT=false
+declare -g WRITE_GUEST_RECORD=false
+declare -ag CLI_ARGS=()
 
 function print_usage {
     printf "Usage: %s [options]\n" "$(basename "$0")"
@@ -132,6 +136,31 @@ function print_usage {
     printf "                 provisioning only)\n"
     printf "  -h             Show this help message\n"
     printf "\n"
+    printf "Guest record (see docs/GUEST_RECORD.md). Creating a guest writes\n"
+    printf "<guest>.vmrecord.json and <guest>.events.jsonl beside its disk when\n"
+    printf "the requester options are given; all of them are then required:\n"
+    printf "  --requester-runtime <claude|codex|agy>\n"
+    printf "  --requester-launcher <personal|work|plain>\n"
+    printf "  --requester-session-id <unique session identity>\n"
+    printf "  --requester-display-name <name shown in the session list>\n"
+    printf "  --purpose <text>  --request-ref <reference>\n"
+    printf "  --valid-until <UTC time, e.g. 2026-12-06T13:00:00Z>\n"
+    printf "  --evidence <true|false>\n"
+    printf "  --retention <keep_until_owner_removes|removable_after_finished>\n"
+    printf "  --identity-source <runtime-provenance|owner-confirmed> (default runtime-provenance)\n"
+    printf "The provider session that runs the command is named by:\n"
+    printf "  --provider-runtime <claude|codex|agy>\n"
+    printf "  --provider-session-id <id>  --provider-display-name <name>\n"
+    printf "Lifecycle commands (start, -S, -c) append an event when these are given.\n"
+    printf "  --authority <requester_notice|owner>  required with -S and -c on a guest\n"
+    printf "                 that has a record, with the provider options: the basis of\n"
+    printf "                 the shutdown or removal.\n"
+    printf "  --record-event <finished_notice|use_confirmed|valid_until_extended|\n"
+    printf "                 evidence_changed|owner_mapping_confirmed|route_confirmed>\n"
+    printf "                 Append one event for an existing record; needs the\n"
+    printf "                 provider options and --event-ref <reference>.\n"
+    printf "  --route <reply route, no secret>  required with --record-event route_confirmed.\n"
+    printf "\n"
     printf "Examples:\n"
     printf "  %s -o rocky8\n" "$(basename "$0")"
     printf "  %s -o debian13-iocrunner -n a\n" "$(basename "$0")"
@@ -149,6 +178,49 @@ if ! groups "$USER" | grep -q "\b${REQUIRED_GROUP}\b"; then
 fi
 
 # --- Argument Processing ---
+# Guest record options are long options with a value. They are taken out of the
+# argument list first; everything else goes to getopts unchanged.
+function parse_long_options {
+    local target
+
+    CLI_ARGS=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --requester-runtime)      target=REC_REQ_RUNTIME ;;
+            --requester-launcher)     target=REC_REQ_LAUNCHER ;;
+            --requester-session-id)   target=REC_REQ_SESSION_ID ;;
+            --requester-display-name) target=REC_REQ_DISPLAY ;;
+            --purpose)                target=REC_PURPOSE ;;
+            --request-ref)            target=REC_REQUEST_REF ;;
+            --valid-until)            target=REC_VALID_UNTIL ;;
+            --evidence)               target=REC_EVIDENCE ;;
+            --retention)              target=REC_RETENTION ;;
+            --identity-source)        target=REC_IDENTITY_SOURCE ;;
+            --provider-runtime)       target=REC_PROV_RUNTIME ;;
+            --provider-session-id)    target=REC_PROV_SESSION_ID ;;
+            --provider-display-name)  target=REC_PROV_DISPLAY ;;
+            --event-ref)              target=REC_EVENT_REF ;;
+            --authority)              target=REC_AUTHORITY ;;
+            --route)                  target=REC_ROUTE ;;
+            --record-event)           target=REC_EVENT; DO_RECORD_EVENT=true ;;
+            *)
+                CLI_ARGS+=("$1")
+                shift
+                continue
+                ;;
+        esac
+        if [[ $# -lt 2 ]]; then
+            printf "Error: Option %s requires an argument.\n" "$1" >&2
+            return 1
+        fi
+        printf -v "${target}" '%s' "$2"
+        shift 2
+    done
+}
+
+parse_long_options "$@" || exit 1
+set -- "${CLI_ARGS[@]+"${CLI_ARGS[@]}"}"
+
 while getopts ":o:n:d:p:m:z:csSFRh" opt; do
     case "$opt" in
         o) OS_TYPE="$OPTARG" ;;
@@ -181,6 +253,13 @@ fi
 if [[ "${DO_REFRESH_HOST_KEY}" == true ]] && \
    { [[ "${DO_CLEANUP}" == true ]] || [[ "${DO_STATUS}" == true ]] || [[ "${DO_STOP}" == true ]]; }; then
     printf "Error: -R is valid only for provisioning.\n" >&2
+    exit 1
+fi
+
+if [[ "${DO_RECORD_EVENT}" == true ]] && \
+   { [[ "${DO_CLEANUP}" == true ]] || [[ "${DO_STATUS}" == true ]] || [[ "${DO_STOP}" == true ]] \
+     || [[ "${DO_FRESH}" == true ]] || [[ "${DO_REFRESH_HOST_KEY}" == true ]]; }; then
+    printf "Error: --record-event cannot be combined with -c, -s, -S, -F, or -R.\n" >&2
     exit 1
 fi
 
@@ -474,6 +553,7 @@ function do_cleanup {
     local state
 
     target_record="$(image_workflow_record_path "${TARGET_DISK}")"
+    vm_record_check_authority "${IMAGE_DIR}" "${VM_NAME}" || return 1
     printf "Cleanup: %s\n" "${VM_NAME}"
 
     # Preserve the domain's actual MAC and disk pair until DHCP removal succeeds.
@@ -512,6 +592,9 @@ function do_cleanup {
     printf "  Removing seed ISO... "
     rm -f "${CLOUD_INIT_ISO}" && printf "[OK]\n" || printf "[not found]\n"
 
+    # The record files stay: the last event removed is how a later reader
+    # learns that the guest is gone and by whom.
+    vm_record_lifecycle_event "${IMAGE_DIR}" "${VM_NAME}" removed || return 1
 }
 
 # --- Graceful Shutdown ---
@@ -542,6 +625,7 @@ function do_stop {
             return 0
             ;;
         running)
+            vm_record_check_authority "${IMAGE_DIR}" "${VM_NAME}" || return 1
             printf "VM '%s' is running. Shutting down (ACPI)...\n" "${VM_NAME}"
             virsh --connect "${LIBVIRT_URI}" shutdown "${VM_NAME}" >/dev/null
             while [[ ${attempt} -lt ${max_retry} ]]; do
@@ -549,6 +633,7 @@ function do_stop {
                 state=$(get_domain_state)
                 if [[ "${state}" == "shut off" ]]; then
                     printf "VM '%s' shut off [OK]\n" "${VM_NAME}"
+                    vm_record_lifecycle_event "${IMAGE_DIR}" "${VM_NAME}" shutdown || return 1
                     return 0
                 fi
                 attempt=$(( attempt + 1 ))
@@ -1404,8 +1489,14 @@ if [[ "${DO_FRESH}" == true ]]; then
 fi
 vm_network_existing_mac || exit 1
 
+if [[ "${DO_RECORD_EVENT}" == true ]]; then
+    vm_record_free_event "${IMAGE_DIR}" "${VM_NAME}" || exit 1
+    printf "Recorded event %s for %s\n" "${REC_EVENT}" "${VM_NAME}"
+    exit 0
+fi
+
 if [[ "${DO_CLEANUP}" == true ]]; then
-    do_cleanup
+    do_cleanup || exit 1
     exit 0
 fi
 
@@ -1457,6 +1548,7 @@ if virsh --connect "${LIBVIRT_URI}" dominfo "${VM_NAME}" >/dev/null 2>&1; then
         "shut off")
             printf "VM '%s' is shut off. Starting...\n" "${VM_NAME}"
             virsh --connect "${LIBVIRT_URI}" start "${VM_NAME}"
+            vm_record_lifecycle_event "${IMAGE_DIR}" "${VM_NAME}" started || exit 1
             wait_for_vm "retry" || exit 1
             printf "%s\n" "------------------------------------------------------------"
             printf "READY\n"
@@ -1498,6 +1590,17 @@ BASE_IMAGE_FULL_PATH="${IMAGE_DIR}/${BASE_IMAGE_NAME}"
 
 printf "Base image : %s (%s)\n" "${BASE_IMAGE_NAME}" "$(base_image_class)"
 
+# The record fields are checked before anything is written, so a missing
+# field never leaves a guest behind without its record.
+if vm_record_requester_given; then
+    : "${REC_IDENTITY_SOURCE:=runtime-provenance}"
+    vm_record_check_create || exit 1
+    vm_record_check_free_name "${IMAGE_DIR}" "${VM_NAME}" || exit 1
+    WRITE_GUEST_RECORD=true
+else
+    printf "Warning: no --requester-* options; no guest record will be written.\n" >&2
+fi
+
 check_dhcp_lease || exit 1
 discover_proxy_configuration
 verify_base_image
@@ -1505,6 +1608,16 @@ prepare_disk
 generate_seed
 register_dhcp || exit 1
 provision_vm
+if [[ "${WRITE_GUEST_RECORD}" == true ]]; then
+    guest_uuid="$(virsh --connect "${LIBVIRT_URI}" domuuid "${VM_NAME}")" || guest_uuid=""
+    if [[ -z "${guest_uuid}" ]] || ! vm_record_write_created "${IMAGE_DIR}" "${VM_NAME}" \
+        "${guest_uuid}" "$(basename "$(image_workflow_record_path "${TARGET_DISK}")")"; then
+        printf "Error: partial creation: %s exists but its guest record was not written.\n" \
+            "${VM_NAME}" >&2
+        exit 1
+    fi
+    printf "Guest record: %s\n" "$(vm_record_fixed_path "${IMAGE_DIR}" "${VM_NAME}")"
+fi
 # A new guest generates new host keys, so a key stored for its address belongs
 # to a removed VM and is refreshed without -R.
 DO_REFRESH_HOST_KEY=true

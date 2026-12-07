@@ -3,7 +3,7 @@
 ##@ Help
 
 .PHONY: help help.detail help.vm check-vm-help check-cloud-init-status \
-	check-proxy-injection check-proxy-checker check-capacity \
+	check-proxy-injection check-proxy-checker check-capacity check-vm-record \
 	check-generated-ansible-inventory check-epics-env-inventory check-runtime-inventory
 
 help: ## Show the operator workflow overview
@@ -81,6 +81,9 @@ check-proxy-checker: ## Verify read-only proxy checks and private descriptor tra
 
 check-capacity: ## Verify the host capacity decision for starting or creating guests
 	$(QUIET) bash $(TOP)/tests/check-capacity.bash
+
+check-vm-record: ## Verify the guest record writer and its lifecycle events
+	$(QUIET) bash $(TOP)/tests/check-vm-record.bash
 
 check-generated-ansible-inventory: ## Verify generated hosts against the Ansible group graph
 	$(QUIET) bash $(TOP)/tests/check-generated-ansible-inventory.bash
