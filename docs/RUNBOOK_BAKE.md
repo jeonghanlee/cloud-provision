@@ -112,6 +112,69 @@ Without `-r` the bake takes whatever the inventory resolves to and the manifest
 record is unchanged. A ref that does not exist fails during the Ansible run and
 publishes nothing.
 
+## Build VM record options
+
+`bin/bake_iocrunner_image.bash` accepts the provisioner's guest record options.
+Supply the requester's actual identity and request values, the invoking
+provider's identity, and the authority for the normal publication stop.
+
+| Options | Required values |
+| --- | --- |
+| `--requester-runtime`, `--requester-launcher` | Runtime (`claude`, `codex`, or `agy`) and launcher (`personal`, `work`, or `plain`) |
+| `--requester-session-id`, `--requester-display-name` | Requester session identity and its separate display name |
+| `--purpose`, `--request-ref` | Purpose and nonempty request reference |
+| `--valid-until` | Absolute UTC time in `YYYY-MM-DDTHH:MM:SSZ` form |
+| `--evidence` | `true` or `false` |
+| `--retention` | `keep_until_owner_removes` or `removable_after_finished` |
+| `--identity-source` | Optional: `runtime-provenance` (default) or `owner-confirmed` |
+| `--provider-runtime`, `--provider-session-id`, `--provider-display-name` | Invoking provider's runtime, session identity, and display name |
+| `--authority` | `owner` for an owner-authorized publication stop; `requester_notice` requires an actual finished notice |
+
+Supplying any record option requires the complete creation and stop identity
+and `-k`. Invalid or incomplete fields stop the driver before VM creation.
+The driver refuses reuse of an existing domain in this record-enabled path.
+Calls without record options retain their argument behavior; they do not waive
+the provider's record policy.
+
+The normal provisioner creates `<guest>.vmrecord.json` and
+`<guest>.events.jsonl` beside the source disk before SSH readiness verification.
+Step 8 forwards provider identity and authority to the normal stop and uses
+the creation `--request-ref` as the stop event reference. The bake accepts no
+independent `--event-ref` input. Status, inventory, and EPICS calls receive no
+record options.
+
+With `-k`, successful publication retains the stopped definition, source disk,
+seed, reservations, guest records, published image, and evidence. A failed
+operation retains its actual partial state. Removal requires the owner's
+authorization and the provisioner's provider/authority fields; a printed
+legacy cleanup command alone does not provide that authority.
+
+For a request that ends 24 hours after creation:
+
+1. Immediately before the authorized invocation, refresh the supplied absolute
+   `--valid-until`; do not reuse a preparation-time preview.
+2. Read `created.utc` from the actual creation record and derive its UTC instant
+   plus exactly 86400 seconds.
+3. After the synchronous driver returns, use the provisioner's existing
+   `--record-event valid_until_extended` operation when alignment is needed.
+   Target that same build VM with `-o` set to the bake's OS selector,
+   `-n build`, `-d` set to the directory of the printed `Source disk`,
+   and `-p` set to the bake's `VM_PREFIX` (default `lab`).
+   Take the original run ID from `guest.name` in its fixed record,
+   after the exact `<prefix>-<os_type>-build-` prefix.
+   Supply it as `IMAGE_WORKFLOW_RUN_ID` on this `create_vm.bash` invocation.
+   Before appending, confirm that these inputs reproduce `guest.name` shown
+   by the bake's `Build VM` output.
+   Supply the actual provider identity, the request reference as `--event-ref`,
+   and the derived `--valid-until`. Preserve the original fixed record.
+4. Before handoff, verify the fixed record and the effective deadline event.
+   Preserve failed outcomes; neither a deadline nor a failed bake grants
+   automatic shutdown, deletion, or retry authority.
+
+Agree this operational sequence with the requester before releasing the native
+bake. The driver forwards the absolute time unchanged; it implements no timer
+or automatic deadline extension.
+
 ## Build VM SSH host keys
 
 A new build VM is a new domain, so `create_vm.bash` removes the stored key of

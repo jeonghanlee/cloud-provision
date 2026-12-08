@@ -12,6 +12,7 @@ declare -g WORKSPACE
 declare -g REAL_SSH_KEYGEN
 declare -g REAL_ANSIBLE_PLAYBOOK
 declare -g REAL_MKTEMP
+declare -g VM_RECORD_CHECKER="${CODEX_HOME:-${HOME}/.codex}/skills/agent-collaboration/scripts/check_vm_records.pl"
 declare -g TEST_TOTAL=0
 declare -g TEST_PASSED=0
 declare -g TEST_FAILED=0
@@ -679,7 +680,7 @@ set -e
 command_name=""
 for argument in "$@"; do
     case "${argument}" in
-        list|dominfo|domiflist|domblklist|domstate|net-dumpxml|net-dhcp-leases|net-update|shutdown|destroy|undefine|uri)
+        list|dominfo|domuuid|domiflist|domblklist|domstate|net-dumpxml|net-dhcp-leases|net-update|shutdown|destroy|undefine|uri)
             command_name="${argument}"
             break
             ;;
@@ -697,6 +698,10 @@ case "${command_name}" in
         ;;
     dominfo)
         [[ -f "${DOMAIN_STATE_FILE}" ]]
+        ;;
+    domuuid)
+        [[ -f "${DOMAIN_STATE_FILE}" ]]
+        printf '%s\n' '11111111-2222-3333-4444-555555555555'
         ;;
     domiflist)
         printf 'Interface Type Source Model MAC\n'
@@ -937,6 +942,13 @@ case "${remote_command}" in
         exit 43
         ;;
     exit)
+        if [[ "${PROMOTION_MODE}" == record-* ]]; then
+            guest="$(cat "${CASE_DIR}/domain.name")"
+            fixed="${CASE_DIR}/images/${guest}.vmrecord.json"
+            if [[ -s "${fixed}" ]]; then
+                cp -- "${fixed}" "${CASE_DIR}/record-before-readiness.json"
+            fi
+        fi
         exit 0
         ;;
     *"/var/lib/cloud/instance/boot-finished"*)
@@ -1170,13 +1182,35 @@ function run_promotion_case {
     if [[ "${mode}" == ethercat-readiness ]]; then
         bake_command[0]="${TOP}/bin/bake_ethercat_image.bash"
     fi
-    [[ "${mode}" == cleanup-* ]] || bake_command+=(-k)
+    [[ "${mode}" == cleanup-* || "${mode}" == record-missing-keep ]] || bake_command+=(-k)
+    if [[ "${mode}" == record-* ]]; then
+        bake_env+=("VM_RECORD_NOW=2026-12-07T00:00:00Z")
+        bake_command+=(
+            --requester-runtime codex --requester-launcher work
+            --requester-display-name 'Requester "fixture" 100%'
+            --purpose 'Verify retained bake record forwarding'
+            --request-ref M3-forwarding-fixture
+            --valid-until 2026-12-08T00:00:00Z
+            --evidence true --retention keep_until_owner_removes
+            --provider-runtime codex --provider-session-id provider-fixture
+            --provider-display-name 'Provider fixture'
+        )
+        [[ "${mode}" == record-missing-requester ]] || \
+            bake_command+=(--requester-session-id requester-fixture)
+        [[ "${mode}" == record-missing-authority ]] || \
+            bake_command+=(--authority owner)
+    fi
     if [[ -n "${CASE_RUNNER_REF:-}" ]]; then
         bake_command+=(-r "${CASE_RUNNER_REF}")
     fi
     env "${bake_env[@]}" "${bake_command[@]}" \
         > "${case_dir}/output.txt" 2>&1 || rc=$?
     printf '%s\n' "${rc}" > "${case_dir}/native-status"
+
+    if [[ "${mode}" == record-* ]]; then
+        assert_record_case "${mode}" "${case_dir}" "${rc}"
+        return 0
+    fi
 
     if [[ "${mode}" == selection-* ]]; then
         assert_selection_case "${mode}" "${case_dir}" "${rc}"
@@ -1677,6 +1711,112 @@ function run_selection_tests {
     run_promotion_case selection-legacy-override rocky8
 }
 
+function assert_record_case {
+    local mode="$1"
+    local case_dir="$2"
+    local rc="$3"
+    local reason=""
+    local guest=""
+    local fixed=""
+    local events=""
+    local checker_rc=0
+    local -a images=()
+
+    if [[ "${mode}" != record-complete ]]; then
+        case "${mode}" in
+            record-missing-requester) reason='--requester-session-id is required' ;;
+            record-missing-authority) reason='--authority must be one of:' ;;
+            record-missing-keep) reason='guest record options require -k' ;;
+        esac
+        if [[ "${rc}" != 0 ]] && grep -Fq -- "${reason}" "${case_dir}/output.txt"; then
+            record_pass "${mode} refuses for the declared field"
+        else
+            record_fail "${mode} refuses for the declared field" \
+                "status=${rc}; expected diagnostic: ${reason}; see ${case_dir}/output.txt"
+        fi
+        if [[ ! -e "${case_dir}/domain.state" && ! -e "${case_dir}/domain.name" ]] && \
+           ! grep -Eq '^(shutdown|destroy|undefine)$' "${case_dir}/lifecycle.log" 2>/dev/null; then
+            record_pass "${mode} refuses before VM creation"
+        else
+            record_fail "${mode} refuses before VM creation" 'domain or lifecycle action exists'
+        fi
+        return 0
+    fi
+
+    expect_equal "${mode} public bake native status" 0 "${rc}"
+    if [[ ! -s "${case_dir}/domain.name" ]]; then
+        record_fail "${mode} real provisioner writes the fixed record" \
+            "no domain identity; see ${case_dir}/output.txt"
+        return 0
+    fi
+    guest="$(cat "${case_dir}/domain.name")"
+    fixed="${case_dir}/images/${guest}.vmrecord.json"
+    events="${case_dir}/images/${guest}.events.jsonl"
+    if [[ -s "${fixed}" ]] && jq -e --arg guest "${guest}" '
+        .guest == {name: $guest, uuid: "11111111-2222-3333-4444-555555555555"} and
+        .requester == {runtime: "codex", launcher: "work", session_id: "requester-fixture",
+                      display_name: "Requester \"fixture\" 100%"} and
+        .request_ref == "M3-forwarding-fixture" and
+        .purpose == "Verify retained bake record forwarding" and
+        .valid_until == "2026-12-08T00:00:00Z" and
+        .evidence == true and .retention == "keep_until_owner_removes" and
+        .identity_source == "runtime-provenance" and
+        .created == {utc: "2026-12-07T00:00:00Z", by: {runtime: "codex",
+                    session_id: "provider-fixture", display_name: "Provider fixture"}}
+    ' "${fixed}" >/dev/null; then
+        record_pass "${mode} real provisioner writes the fixed record"
+    else
+        record_fail "${mode} real provisioner writes the fixed record" "missing or mismatched ${fixed}"
+    fi
+    if [[ -s "${case_dir}/record-before-readiness.json" ]] && \
+       cmp -s -- "${fixed}" "${case_dir}/record-before-readiness.json"; then
+        record_pass "${mode} fixes the record before SSH readiness"
+    else
+        record_fail "${mode} fixes the record before SSH readiness" 'record absent at readiness or changed afterwards'
+    fi
+    if [[ -s "${events}" ]] && jq -se '
+        length == 2 and .[0].event == "created" and .[1].event == "shutdown" and
+        all(.[]; .ref == "M3-forwarding-fixture" and .by == {runtime: "codex",
+            session_id: "provider-fixture", display_name: "Provider fixture"}) and
+        .[1].authority == "owner"
+    ' "${events}" >/dev/null; then
+        record_pass "${mode} binds the real stop event to the creation request"
+    else
+        record_fail "${mode} binds the real stop event to the creation request" "missing or mismatched ${events}"
+    fi
+    if [[ -f "${fixed}" && "$(stat -c %a "${fixed}")" == 600 &&
+          -f "${events}" && "$(stat -c %a "${events}")" == 600 ]]; then
+        record_pass "${mode} restricts both record files to their owner"
+    else
+        record_fail "${mode} restricts both record files to their owner" 'expected mode 600'
+    fi
+    env VM_RECORD_NOW=2026-12-07T00:00:00Z perl "${VM_RECORD_CHECKER}" \
+        -d "${case_dir}/images" --ignore '^(Rocky-|iocrunner-)' \
+        > "${case_dir}/record-checker.stdout" 2> "${case_dir}/record-checker.stderr" || checker_rc=$?
+    printf '%s\n' "${checker_rc}" > "${case_dir}/record-checker.status"
+    if [[ "${checker_rc}" == 0 ]] && \
+       grep -Fxq 'guests=1 open=1' "${case_dir}/record-checker.stdout" && \
+       grep -Eq "^${guest}[[:space:]]+shut-off[[:space:]]+open[[:space:]]" "${case_dir}/record-checker.stdout"; then
+        record_pass "${mode} real shared checker accepts the stopped guest"
+    else
+        record_fail "${mode} real shared checker accepts the stopped guest" \
+            "status=${checker_rc}; see ${case_dir}/record-checker.stdout and .stderr"
+    fi
+    if [[ -f "${case_dir}/images/${guest}.qcow2" && -f "${case_dir}/images/${guest}-seed.iso" &&
+          -s "${case_dir}/reservation-live.xml" && -s "${case_dir}/reservation-config.xml" &&
+          -f "${case_dir}/domain.state" && "$(cat "${case_dir}/domain.state")" == 'shut off' ]]; then
+        record_pass "${mode} retains the stopped build and reservations"
+    else
+        record_fail "${mode} retains the stopped build and reservations" 'a required build resource is absent'
+    fi
+    mapfile -t images < <(find "${case_dir}/images" -maxdepth 1 -type f -name 'iocrunner-*.qcow2')
+    if [[ "${#images[@]}" == 1 && -s "${images[0]}.manifest" && -s "${images[0]}.creation-record" ]]; then
+        record_pass "${mode} retains the published image pair"
+    else
+        record_fail "${mode} retains the published image pair" 'expected one complete published pair'
+    fi
+}
+
 mkdir -p -- "${TOP}/work/tmp"
 WORKSPACE="$(mktemp -d "${TOP}/work/tmp/iocrunner-bake-provenance-test.XXXXXX")"
 "${REAL_SSH_KEYGEN}" -q -t ed25519 -N '' -f "${WORKSPACE}/host-key"
@@ -1697,6 +1837,9 @@ case "${1:-all}" in
     selection)
         run_selection_tests
         ;;
+    record-complete|record-missing-requester|record-missing-authority|record-missing-keep)
+        run_promotion_case "$1" rocky8
+        ;;
     seed-omission)
         run_promotion_case seed-argument-omission rocky8
         ;;
@@ -1711,6 +1854,10 @@ case "${1:-all}" in
         esac
         ;;
     all)
+        run_promotion_case record-complete rocky8
+        run_promotion_case record-missing-requester rocky8
+        run_promotion_case record-missing-authority rocky8
+        run_promotion_case record-missing-keep rocky8
         run_validator_tests
         run_selection_tests
         run_ref_guard_tests
@@ -1730,7 +1877,7 @@ case "${1:-all}" in
         done
         ;;
     *)
-        printf "Usage: %s [validator|promotion|selection|seed-omission|seal-case|all]\n" \
+        printf "Usage: %s [validator|promotion|selection|record-complete|record-missing-requester|record-missing-authority|record-missing-keep|seed-omission|seal-case|all]\n" \
             "$(basename "$0")" >&2
         exit 2
         ;;

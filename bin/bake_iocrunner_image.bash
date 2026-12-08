@@ -11,6 +11,7 @@ SC_RPATH="$(realpath "$0")"
 SC_TOP="${SC_RPATH%/*}/.."
 SC_TOP="$(realpath "${SC_TOP}")"
 source "${SC_TOP}/bin/image_workflow.bash"
+source "${SC_TOP}/bin/vm_record.bash"
 
 declare -g OS_TYPE=""
 declare -g IMAGE_DIR="${IMAGE_DIR:-${HOME}/libvirt/images}"
@@ -41,6 +42,10 @@ declare -g BAKE_EPICS_CHECKOUT="/opt/epics"
 declare -g EPICS_INPUTS_HASH=""
 declare -g EPICS_ENV_VERSION=""
 declare -ag SPECIES_EXTRA_VARS=()
+declare -g RECORD_OPTIONS_GIVEN=false
+declare -ag CLI_ARGS=()
+declare -ag RECORD_CREATE_ARGS=()
+declare -ag RECORD_STOP_ARGS=()
 readonly EPICS_DISTRIBUTION_REPO="https://github.com/jeonghanlee/EPICS-env-distribution"
 
 # Connection multiplexing is refused for every ssh this bake makes. An operator
@@ -81,6 +86,54 @@ function print_usage {
     printf "  -f <flavor>     Golden flavor: iocrunner or iocrunner-nfs\n"
     printf "                  (default: iocrunner)\n"
     printf "  -h              Show this help\n"
+    printf "\nGuest record options (require -k and the complete creation/stop identity):\n"
+    printf "  --requester-runtime <claude|codex|agy>\n"
+    printf "  --requester-launcher <personal|work|plain>\n"
+    printf "  --requester-session-id <id>  --requester-display-name <name>\n"
+    printf "  --purpose <text>  --request-ref <reference>\n"
+    printf "  --valid-until <YYYY-MM-DDTHH:MM:SSZ>\n"
+    printf "  --evidence <true|false>\n"
+    printf "  --retention <keep_until_owner_removes|removable_after_finished>\n"
+    printf "  --identity-source <runtime-provenance|owner-confirmed> (default: runtime-provenance)\n"
+    printf "  --provider-runtime <claude|codex|agy>\n"
+    printf "  --provider-session-id <id>  --provider-display-name <name>\n"
+    printf "  --authority <requester_notice|owner>\n"
+    printf "The normal stop uses --request-ref as its event reference.\n"
+}
+
+# Record values remain data; short options retain their existing getopts path.
+function parse_record_options {
+    local target
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --requester-runtime)      target=REC_REQ_RUNTIME ;;
+            --requester-launcher)     target=REC_REQ_LAUNCHER ;;
+            --requester-session-id)   target=REC_REQ_SESSION_ID ;;
+            --requester-display-name) target=REC_REQ_DISPLAY ;;
+            --purpose)                target=REC_PURPOSE ;;
+            --request-ref)            target=REC_REQUEST_REF ;;
+            --valid-until)            target=REC_VALID_UNTIL ;;
+            --evidence)               target=REC_EVIDENCE ;;
+            --retention)              target=REC_RETENTION ;;
+            --identity-source)        target=REC_IDENTITY_SOURCE ;;
+            --provider-runtime)       target=REC_PROV_RUNTIME ;;
+            --provider-session-id)    target=REC_PROV_SESSION_ID ;;
+            --provider-display-name)  target=REC_PROV_DISPLAY ;;
+            --authority)              target=REC_AUTHORITY ;;
+            *) CLI_ARGS+=("$1"); shift; continue ;;
+        esac
+        [[ $# -ge 2 ]] || die "$1 requires an argument"
+        RECORD_OPTIONS_GIVEN=true
+        printf -v "${target}" '%s' "$2"
+        if [[ "${target}" != REC_AUTHORITY ]]; then
+            RECORD_CREATE_ARGS+=("$1" "$2")
+        fi
+        case "${target}" in
+            REC_PROV_*|REC_AUTHORITY) RECORD_STOP_ARGS+=("$1" "$2") ;;
+        esac
+        shift 2
+    done
 }
 
 function require_command {
@@ -390,6 +443,9 @@ function seal_proxy_contract {
     SEALED_SOURCE_DISK="${SOURCE_DISK}"
 }
 
+parse_record_options "$@"
+set -- "${CLI_ARGS[@]}"
+
 while getopts ":o:d:a:kr:f:h" opt; do
     case "${opt}" in
         o) OS_TYPE="${OPTARG}" ;;
@@ -414,6 +470,14 @@ case "${FLAVOR}" in
     iocrunner-nfs) ASSEMBLY="playbooks/species/iocrunner_nfs.yml" ;;
     *) die "-f must be iocrunner or iocrunner-nfs (got: ${FLAVOR})" ;;
 esac
+
+if [[ "${RECORD_OPTIONS_GIVEN}" == true ]]; then
+    vm_record_check_create || exit 1
+    vm_record_check_choice --authority "${REC_AUTHORITY}" "${VM_RECORD_AUTHORITIES}" || exit 1
+    [[ "${KEEP_VM}" == true ]] || die "guest record options require -k"
+    RECORD_CREATE_ARGS+=(-F)
+    RECORD_STOP_ARGS+=(--event-ref "${REC_REQUEST_REF}")
+fi
 
 for command_name in ansible-playbook ansible-inventory awk cp du git id jq mkdir mktemp mv qemu-img realpath sed \
                     sha256sum sort ssh ssh-keygen stat virsh; do
@@ -508,7 +572,8 @@ printf "  Ansible    : %s\n" "${ANSIBLE_DIR}"
 printf "%s\n" "------------------------------------------------------------"
 
 printf "\nStep 1/8: Boot a fresh %s\n" "${VM_NAME}"
-"${CREATE_VM}" -o "${OS_TYPE}" -n "${NODE_ID}" -d "${IMAGE_DIR}" -p "${VM_PREFIX}" -R
+"${CREATE_VM}" -o "${OS_TYPE}" -n "${NODE_ID}" -d "${IMAGE_DIR}" -p "${VM_PREFIX}" \
+    -R "${RECORD_CREATE_ARGS[@]}"
 
 printf "\nStep 2/8: Resolve the VM address and generate runtime inventory\n"
 VM_IP="$(
@@ -582,7 +647,7 @@ printf "\nStep 8/8: Shutdown and publish the validated pair\n"
    "${SEALED_SOURCE_DISK}" == "${SOURCE_DISK}" ]] \
     || die "terminal seal state does not match the exact build VM and disk"
 "${CREATE_VM}" -o "${OS_TYPE}" -n "${NODE_ID}" -d "${IMAGE_DIR}" \
-    -p "${VM_PREFIX}" -S
+    -p "${VM_PREFIX}" -S "${RECORD_STOP_ARGS[@]}"
 [[ "$(virsh --connect "${LIBVIRT_URI}" domstate "${VM_NAME}")" == "shut off" ]] \
     || die "exact build VM is not shut off after the shared stop"
 [[ -f "${SOURCE_DISK}" && ! -L "${SOURCE_DISK}" ]] \
