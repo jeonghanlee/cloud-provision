@@ -69,6 +69,14 @@ function die {
     exit 1
 }
 
+function validate_instance_label {
+    local LC_ALL=C
+
+    [[ "${NODE_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+        || die "invalid instance label: ${NODE_ID}"
+    [[ "${NODE_ID}" != dhcp ]] || die "instance label dhcp is not supported"
+}
+
 function print_usage {
     printf "Usage: %s -o <os_type> [options]\n" "$(basename "$0")"
     printf "\n"
@@ -78,6 +86,7 @@ function print_usage {
     printf "  -o <os_type>    rocky8 or debian13\n"
     printf "\n"
     printf "Options:\n"
+    printf "  -n <instance>   Build instance label (default: build)\n"
     printf "  -d <image_dir>  Image storage (default: %s)\n" "${IMAGE_DIR}"
     printf "  -a <dir>        ansible-provision directory (default: %s)\n" "${ANSIBLE_DIR}"
     printf "  -k              Keep the build VM after bake (default: destroy)\n"
@@ -446,9 +455,10 @@ function seal_proxy_contract {
 parse_record_options "$@"
 set -- "${CLI_ARGS[@]}"
 
-while getopts ":o:d:a:kr:f:h" opt; do
+while getopts ":o:n:d:a:kr:f:h" opt; do
     case "${opt}" in
         o) OS_TYPE="${OPTARG}" ;;
+        n) NODE_ID="${OPTARG}" ;;
         d) IMAGE_DIR="${OPTARG}" ;;
         a) ANSIBLE_DIR="${OPTARG}" ;;
         k) KEEP_VM=true ;;
@@ -459,6 +469,8 @@ while getopts ":o:d:a:kr:f:h" opt; do
         ?) die "unknown option -${OPTARG}" ;;
     esac
 done
+
+validate_instance_label
 
 [[ -n "${OS_TYPE}" ]] || die "-o <os_type> is required"
 case "${OS_TYPE}" in
@@ -512,7 +524,6 @@ if ! IMAGE_WORKFLOW_RUN_ID="$(image_workflow_resolve_run_id \
     "${IMAGE_WORKFLOW_RUN_ID}")"; then
     die "IMAGE_WORKFLOW_RUN_ID must match YYYYMMDDTHHMMSSZ-<12 lowercase hex>"
 fi
-NODE_ID="build"
 export IMAGE_WORKFLOW_RUN_ID
 if ! OUTPUT_IMAGE="${IMAGE_DIR}/$(image_workflow_image_name \
     "${FLAVOR}" "${OS_TYPE}" "${IMAGE_WORKFLOW_RUN_ID}")"; then

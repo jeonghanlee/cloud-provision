@@ -17,6 +17,8 @@ declare -g TEST_TOTAL=0
 declare -g TEST_PASSED=0
 declare -g TEST_FAILED=0
 declare -ag FAILED_DETAILS=()
+readonly INSTANCE_TEST_LABEL="m3label9"
+readonly INSTANCE_TEST_RUN_ID="20261210T120000Z-111111111111"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TOP="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -868,7 +870,7 @@ for argument in "$@"; do
     if [[ "${expect_inventory_path}" == true ]]; then
         expect_inventory_path=false
         if [[ -f "${argument}" ]] && \
-           grep -Eq "^lab-${CASE_OS_TYPE}-build-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12} ansible_host=192\\.168\\.123\\.[0-9]+ ansible_user=vmadmin$" \
+           grep -Eq "^lab-${CASE_OS_TYPE}-${CASE_INSTANCE:-build}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12} ansible_host=192\\.168\\.123\\.[0-9]+ ansible_user=vmadmin$" \
                "${argument}" && \
            grep -Fxq "[${CASE_OS_TYPE}]" "${argument}" && \
            grep -Fxq '[iocrunner]' "${argument}"; then
@@ -1046,8 +1048,9 @@ EOF
 function run_promotion_case {
     local mode="$1"
     local os_type="$2"
+    local instance_case="${3:-}"
     local os_family base_image_name
-    local label="${mode}-${os_type}"
+    local label="${mode}-${os_type}${3:+-$3}"
     local case_dir="${WORKSPACE}/promotion-${label}"
     local fakebin="${case_dir}/bin"
     local image_dir="${case_dir}/images"
@@ -1203,9 +1206,33 @@ function run_promotion_case {
     if [[ -n "${CASE_RUNNER_REF:-}" ]]; then
         bake_command+=(-r "${CASE_RUNNER_REF}")
     fi
+    if [[ -n "${instance_case}" ]]; then
+        bake_env+=("IMAGE_WORKFLOW_RUN_ID=${INSTANCE_TEST_RUN_ID}"
+            "CASE_INSTANCE=${INSTANCE_TEST_LABEL}")
+        case "${instance_case}" in
+            L1|L2|L3) bake_command+=(-n "${INSTANCE_TEST_LABEL}") ;;
+            L4) bake_command+=(-n "") ;;
+            L5) bake_command+=(-n "two labels") ;;
+            L6) bake_command+=(-n "nested/label") ;;
+            L7) bake_command+=(-n -k) ;;
+            L8) bake_command+=(-n) ;;
+            L9) bake_command+=(-n dhcp) ;;
+        esac
+    fi
+    printf '%q ' env "${bake_env[@]}" "${bake_command[@]}" > "${case_dir}/argv.txt"
+    printf '\n' >> "${case_dir}/argv.txt"
+    sha256sum "${BAKE}" "${TOP}/bin/create_vm.bash" "${TOP}/bin/vm_record.bash" \
+        "${TOP}/bin/generate_ansible_inventory.bash" "${VALIDATOR}" \
+        "${TOP}/bin/image_workflow.bash" > "${case_dir}/source.sha256"
     env "${bake_env[@]}" "${bake_command[@]}" \
-        > "${case_dir}/output.txt" 2>&1 || rc=$?
+        > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt" || rc=$?
     printf '%s\n' "${rc}" > "${case_dir}/native-status"
+    cat "${case_dir}/stdout.txt" "${case_dir}/stderr.txt" > "${case_dir}/output.txt"
+
+    if [[ -n "${instance_case}" ]]; then
+        assert_instance_case "${instance_case}" "${case_dir}" "${rc}"
+        return 0
+    fi
 
     if [[ "${mode}" == record-* ]]; then
         assert_record_case "${mode}" "${case_dir}" "${rc}"
@@ -1556,6 +1583,120 @@ function run_promotion_case {
     fi
 }
 
+function assert_instance_case {
+    local name="$1"
+    local case_dir="$2"
+    local rc="$3"
+    local guest="lab-rocky8-${INSTANCE_TEST_LABEL}-${INSTANCE_TEST_RUN_ID}"
+    local image="${case_dir}/images/iocrunner-rocky8-${INSTANCE_TEST_RUN_ID}.qcow2"
+    local disk="${case_dir}/images/${guest}.qcow2"
+    local fixed="${case_dir}/images/${guest}.vmrecord.json"
+    local events="${case_dir}/images/${guest}.events.jsonl"
+    local reason='invalid instance label'
+    local guidance="IMAGE_WORKFLOW_RUN_ID=${INSTANCE_TEST_RUN_ID} ${TOP}/bin/create_vm.bash"
+
+    case "${name}" in
+        L1)
+            expect_equal 'L1 selected-label native completion' 0 "${rc}"
+            if [[ -s "${case_dir}/domain.name" && "$(cat "${case_dir}/domain.name")" == "${guest}" &&
+                  -s "${disk}" && -s "${case_dir}/images/${guest}-seed.iso" && -s "${fixed}" ]] &&
+               jq -e --arg guest "${guest}" '.guest == {name:$guest,uuid:"11111111-2222-3333-4444-555555555555"}' \
+                   "${fixed}" >/dev/null &&
+               cmp -s -- "${fixed}" "${case_dir}/record-before-readiness.json"; then
+                record_pass 'L1 exact guest disk seed and fixed-record identity'
+            else
+                record_fail 'L1 exact guest disk seed and fixed-record identity' "expected ${guest}; see ${case_dir}"
+            fi
+            if [[ -s "${case_dir}/runtime-inventory.ini" ]] &&
+               grep -Eq "^${guest} ansible_host=192[.]168[.]123[.][0-9]+ ansible_user=vmadmin$" \
+                   "${case_dir}/runtime-inventory.ini" &&
+               grep -Fxq '[rocky8]' "${case_dir}/runtime-inventory.ini" &&
+               grep -Fxq '[iocrunner]' "${case_dir}/runtime-inventory.ini" &&
+               [[ "$(grep -Fxc "${guest}" "${case_dir}/runtime-inventory.ini")" == 1 ]]; then
+                record_pass 'L1 exact runtime host and groups'
+            else
+                record_fail 'L1 exact runtime host and groups' "expected ${guest} in rocky8 and iocrunner; see ${case_dir}"
+            fi
+            if [[ -s "${image}" && -s "${image}.manifest" && -s "${image}.creation-record" ]] &&
+               grep -Fxq "image_name=${image##*/}" "${image}.creation-record" &&
+               grep -Fxq "image_id=${INSTANCE_TEST_RUN_ID}" "${image}.creation-record" &&
+               grep -Fxq "source_image=${guest}.qcow2" "${image}.creation-record"; then
+                record_pass 'L1 unchanged publication name and selected source identity'
+            else
+                record_fail 'L1 unchanged publication name and selected source identity' "expected ${image} from ${guest}; see ${case_dir}"
+            fi
+            if [[ -s "${events}" && -s "${case_dir}/reservation-live.xml" &&
+                  -s "${case_dir}/reservation-config.xml" && -s "${case_dir}/domain.state" &&
+                  "$(cat "${case_dir}/domain.state")" == 'shut off' && -s "${disk}" &&
+                  -s "${case_dir}/images/${guest}-seed.iso" ]] &&
+               jq -se 'length == 2 and .[0].event == "created" and .[1].event == "shutdown" and
+                   .[1].authority == "owner" and all(.[]; .ref == "M3-forwarding-fixture")' \
+                   "${events}" >/dev/null; then
+                record_pass 'L1 retained selected build and valid shutdown event'
+            else
+                record_fail 'L1 retained selected build and valid shutdown event' "missing retained resource or selected stop event; see ${case_dir}"
+            fi
+            ;;
+        L2)
+            expect_equal 'L2 selected-label cleanup native completion' 0 "${rc}"
+            if [[ -s "${case_dir}/domain.name" && "$(cat "${case_dir}/domain.name")" == "${guest}" &&
+                  ! -e "${case_dir}/domain.state" && ! -e "${disk}" &&
+                  ! -e "${disk}.creation-record" && ! -e "${case_dir}/images/${guest}-seed.iso" &&
+                  ! -e "${case_dir}/reservation-live.xml" && ! -e "${case_dir}/reservation-config.xml" &&
+                  -s "${image}" && -s "${image}.manifest" && -s "${image}.creation-record" ]]; then
+                record_pass 'L2 exact selected resources removed after publication'
+            else
+                record_fail 'L2 exact selected resources removed after publication' "selected resources remain or publication missing; see ${case_dir}"
+            fi
+            ;;
+        L3)
+            if [[ "${rc}" != 0 ]] && grep -Fq 'app_conserver' "${case_dir}/output.txt" &&
+               [[ -s "${case_dir}/runtime-inventory.ini" && -s "${case_dir}/remote.manifest" &&
+                  ! -e "${image}" ]]; then
+                record_pass 'L3 native validator rejection before publication'
+            else
+                record_fail 'L3 native validator rejection before publication' "expected real validator failure; native=${rc}; see ${case_dir}/output.txt"
+            fi
+            guidance+=" -o rocky8 -n ${INSTANCE_TEST_LABEL} -d ${case_dir}/images -p lab -c"
+            if grep -Fq "Build VM ${guest} was left for inspection" "${case_dir}/output.txt" &&
+               grep -Fq "${guidance}" "${case_dir}/output.txt"; then
+                record_pass 'L3 exact selected-label failure guidance'
+            else
+                record_fail 'L3 exact selected-label failure guidance' "expected ${guidance}; see ${case_dir}/output.txt"
+            fi
+            ;;
+        L4|L5|L6|L7|L8|L9)
+            case "${name}" in
+                L8) reason='-n requires an argument' ;;
+                L9) reason='instance label dhcp is not supported' ;;
+            esac
+            if [[ "${rc}" != 0 ]] && grep -Fq -- "${reason}" "${case_dir}/output.txt"; then
+                record_pass "${name} exact input diagnostic"
+            else
+                record_fail "${name} exact input diagnostic" "expected ${reason}; native=${rc}; see ${case_dir}/output.txt"
+            fi
+            if [[ ! -s "${case_dir}/lifecycle.log" && ! -s "${case_dir}/calls.log" &&
+                  ! -e "${case_dir}/domain.state" && ! -e "${case_dir}/domain.name" ]] &&
+               ! grep -Eq '^Bake:|^Bake evidence retained:' "${case_dir}/output.txt"; then
+                record_pass "${name} no external or provisioning side effects"
+            else
+                record_fail "${name} no external or provisioning side effects" "external boundary or workspace reached; see ${case_dir}"
+            fi
+            ;;
+    esac
+}
+
+function run_instance_tests {
+    local name
+
+    run_promotion_case record-complete rocky8 L1
+    run_promotion_case cleanup-success rocky8 L2
+    run_promotion_case validator-reject rocky8 L3
+    for name in L4 L5 L6 L7 L8 L9; do
+        run_promotion_case record-complete rocky8 "${name}"
+    done
+}
+
 function print_summary {
     printf "Summary: %s passed / %s total\n" "${TEST_PASSED}" "${TEST_TOTAL}"
     if [[ "${TEST_FAILED}" -gt "0" ]]; then
@@ -1837,6 +1978,18 @@ case "${1:-all}" in
     selection)
         run_selection_tests
         ;;
+    instance-labels)
+        run_instance_tests
+        ;;
+    instance-case)
+        case "${2:-}" in
+            L1) run_promotion_case record-complete rocky8 L1 ;;
+            L2) run_promotion_case cleanup-success rocky8 L2 ;;
+            L3) run_promotion_case validator-reject rocky8 L3 ;;
+            L4|L5|L6|L7|L8|L9) run_promotion_case record-complete rocky8 "$2" ;;
+            *) printf 'Usage: %s instance-case L1..L9\n' "$0" >&2; exit 2 ;;
+        esac
+        ;;
     record-complete|record-missing-requester|record-missing-authority|record-missing-keep)
         run_promotion_case "$1" rocky8
         ;;
@@ -1854,6 +2007,7 @@ case "${1:-all}" in
         esac
         ;;
     all)
+        run_instance_tests
         run_promotion_case record-complete rocky8
         run_promotion_case record-missing-requester rocky8
         run_promotion_case record-missing-authority rocky8
@@ -1877,7 +2031,7 @@ case "${1:-all}" in
         done
         ;;
     *)
-        printf "Usage: %s [validator|promotion|selection|record-complete|record-missing-requester|record-missing-authority|record-missing-keep|seed-omission|seal-case|all]\n" \
+        printf "Usage: %s [validator|promotion|selection|instance-labels|instance-case L1..L9|record-complete|record-missing-requester|record-missing-authority|record-missing-keep|seed-omission|seal-case|all]\n" \
             "$(basename "$0")" >&2
         exit 2
         ;;

@@ -112,6 +112,118 @@ Without `-r` the bake takes whatever the inventory resolves to and the manifest
 record is unchanged. A ref that does not exist fails during the Ansible run and
 publishes nothing.
 
+## Selecting an IOC runner build instance
+
+`bin/bake_iocrunner_image.bash` accepts `-n <instance>` and defaults to `build`.
+Labels use ASCII `[A-Za-z0-9][A-Za-z0-9._-]*`; empty values, whitespace,
+slashes, leading dashes, and the reserved label `dhcp` are refused before
+dependency discovery or provisioning. The existing Make bake targets retain
+the default label. The following example selects a named static instance,
+`retry1`, through the driver CLI. Run it in Bash from the selected
+cloud-provision checkout root, with the site's existing image directory:
+
+```bash
+bake_os=rocky8
+bake_instance=retry1
+bake_images="${IMAGE_DIR:-${HOME}/libvirt/images}"
+bake_prefix="${VM_PREFIX:-lab}"
+test -d "$bake_images"
+bake_images="$(realpath "$bake_images")"
+source bin/image_workflow.bash
+export IMAGE_WORKFLOW_RUN_ID="$(image_workflow_new_run_id)"
+export VM_PREFIX="$bake_prefix"
+bake_guest="$(image_workflow_vm_name "$bake_prefix" "$bake_os" "$bake_instance" "$IMAGE_WORKFLOW_RUN_ID")"
+bake_mac="$(source bin/vm_network.bash; vm_network_mac "$bake_guest")"
+printf 'VM=%s\nMAC=%s\n' "$bake_guest" "$bake_mac"
+```
+
+The build identity is `<prefix>-<os>-<instance>-<run-id>`. Creation, status,
+inventory, publication stop, optional cleanup, and failure guidance use that
+same instance. The published image remains `<flavor>-<os>-<run-id>.qcow2`;
+its creation record names the actual selected source disk.
+
+Generate `IMAGE_WORKFLOW_RUN_ID` once and keep this shell and these values
+through the checks and the bake. Do not generate another run ID after checking
+the candidate: the domain, source disk, seed and MAC would change. The
+following checks allocate nothing. Stop on any unexpected command error.
+
+First list the domains and candidate files:
+
+```bash
+bake_domains="$(virsh --connect qemu:///system list --all --name)"
+printf '%s\n' "$bake_domains" | grep -Fx -- "$bake_guest"
+ls -ld -- "$bake_images/$bake_guest"*
+ls -ld -- "$bake_images/iocrunner-$bake_os-$IMAGE_WORKFLOW_RUN_ID"*
+```
+
+The domain listing must succeed. No matching domain is the expected `grep`
+status 1; missing candidate files are the expected `ls` status 2. Any matching
+domain or file means stop and choose another candidate. Only after confirming
+domain absence, use the provisioner's read-only status with the same selectors:
+
+```bash
+bake_vm=(bin/create_vm.bash -o "$bake_os" -n "$bake_instance" -d "$bake_images" -p "$bake_prefix")
+bake_status_rc=0
+bake_status="$("${bake_vm[@]}" -s)" || bake_status_rc=$?
+printf '%s\n' "$bake_status"
+printf 'Status=%s\n' "$bake_status_rc"
+bake_ip="$(sed -n 's/^Note: .* mapped to //p' <<< "$bake_status")"
+test -n "$bake_ip"
+```
+
+For this fresh named instance, require status 1 with `Domain : not defined`
+(allowing the printed alignment spaces), `VM Name` equal to `$bake_guest`,
+and one mapped address in `$bake_ip`. This example uses a hashed named
+instance, not the separate `main` base address. An unavailable connection or
+any existing domain is not an absent-domain result.
+
+Inspect both reservation views, leases, and the stored key for that address:
+
+```bash
+virsh --connect qemu:///system net-dumpxml lab
+virsh --connect qemu:///system net-dumpxml lab --inactive
+virsh --connect qemu:///system net-dhcp-leases lab
+bake_known_hosts="${HOME}/.ssh/known_hosts"
+if test -f "$bake_known_hosts"; then ssh-keygen -F "$bake_ip" -f "$bake_known_hosts"; fi
+```
+
+Neither reservation view may claim the exact `$bake_ip` or `$bake_mac`, and
+there must be no active lease for that address. A different label may hash
+to an occupied address: it is a candidate, not an allocation. Neither a new
+run ID nor a different VM prefix alone selects a different address. If the
+address is occupied, choose another instance and repeat preparation and checks.
+Do not remove a guest, lease or reservation as part of this read-only procedure.
+
+For `ssh-keygen`, status 1 means no stored match; status 0 reports a stored
+key. A missing known-hosts file needs no lookup. Existing keys follow the
+"Build VM SSH host keys" procedure below; do not delete or replace them during
+these checks. Other lookup errors stop preparation.
+
+After the checks pass and provisioning is authorized, construct the bake
+command in the same shell:
+
+```bash
+bake_command=(bin/bake_iocrunner_image.bash -o "$bake_os" -n "$bake_instance" -d "$bake_images" -k)
+```
+
+Append the complete requester/provider options from "Build VM record options"
+below when a guest record is required. Invoke only after those fields are
+complete. The exported run ID and prefix remain the ones checked above:
+
+```bash
+"${bake_command[@]}"
+```
+
+The `Build VM` and `Source disk` printed by the bake must name `$bake_guest`
+and `$bake_images/$bake_guest.qcow2`. A preflight result is not a reservation;
+the provisioner's normal conflict checks still run immediately before creation.
+
+Retain earlier guests, disks, reservations, and evidence when they are still
+needed. Choose and preflight a distinct label for a fresh IOC runner bake;
+do not release an earlier reservation to make room for the same label.
+EtherCAT has an independent fixed `build` instance and does not accept this
+IOC runner option.
+
 ## Build VM record options
 
 `bin/bake_iocrunner_image.bash` accepts the provisioner's guest record options.
@@ -158,10 +270,11 @@ For a request that ends 24 hours after creation:
 3. After the synchronous driver returns, use the provisioner's existing
    `--record-event valid_until_extended` operation when alignment is needed.
    Target that same build VM with `-o` set to the bake's OS selector,
-   `-n build`, `-d` set to the directory of the printed `Source disk`,
+   `-n` set to the selected instance (`build` when omitted from the bake),
+   `-d` set to the directory of the printed `Source disk`,
    and `-p` set to the bake's `VM_PREFIX` (default `lab`).
    Take the original run ID from `guest.name` in its fixed record,
-   after the exact `<prefix>-<os_type>-build-` prefix.
+   after the exact `<prefix>-<os_type>-<instance>-` prefix.
    Supply it as `IMAGE_WORKFLOW_RUN_ID` on this `create_vm.bash` invocation.
    Before appending, confirm that these inputs reproduce `guest.name` shown
    by the bake's `Build VM` output.
@@ -195,7 +308,8 @@ again.
 
 ## Build VM address lease
 
-Each bake's build VM has a new name and MAC at the same build address. Both
+Each bake with the same OS and instance has a new name and MAC at the same
+build address. Both
 bake entry points remove the build VM after a successful bake unless `-k` is
 given. The previous build VM's DHCP lease stays active for up to one hour
 after it is removed. A bake of the same OS started within that time stops at
@@ -215,18 +329,22 @@ Step 1 then reports the VM instead:
 Error: <address> is in use by the VM with MAC <mac>, which holds its reservation and an active lease; nothing was created.
 ```
 
-Remove that VM, then retry after its lease expires. A failed bake printed
-the exact cleanup command (see "Failed bake mid-way"). A bake kept with `-k`
-prints no complete command, so build it from the VM's name, which
-`virsh list --all` shows as `lab-<os>-build-<run-id>`:
+When that VM must be retained, use a distinct, preflighted IOC runner instance
+as described above. Remove it only when the owner authorizes removal, then
+retry after its lease expires. A failed bake printed the exact cleanup
+command (see "Failed bake mid-way"). A bake kept with `-k` prints no complete
+command, so use its recorded selectors and exact guest name:
 
 ```bash
-IMAGE_WORKFLOW_RUN_ID=<run-id> bin/create_vm.bash -o <os> -n build -d <IMAGE_DIR> -p lab -c
+IMAGE_WORKFLOW_RUN_ID=<run-id> bin/create_vm.bash -o <os> -n <instance> -d <IMAGE_DIR> -p lab -c
 ```
 
-Take `<os>` and `<run-id>` from the name, not from the bake command line. The
+Confirm `<os>`, `<instance>`, prefix, and `<run-id>` reproduce the original
+guest name before any lifecycle operation. Recorded guests also require the
+provider and authority options described above. The
 EtherCAT build VM runs the `<os>-rtbase` selector, so its name reads
-`lab-debian13-rtbase-build-<run-id>` and `<os>` is `debian13-rtbase`.
+`lab-debian13-rtbase-build-<run-id>`, `<os>` is `debian13-rtbase`, and its
+instance remains `build`.
 
 ## Fresh consumer SSH host keys
 
@@ -471,19 +589,20 @@ ssh -o ControlMaster=no -o ControlPath=none vmadmin@<vm-ip> sudo tail -n 80 /var
 `set -e` aborts the script; know what state remains:
 
 - The build VM survives, running and half-provisioned. Its name includes the
-  current run ID, so a later bake creates a different build VM. Inspect the
-  failed VM, then run the printed cleanup command when a clean retry is intended.
+  current run ID. A later run ID changes the name, but the same OS and instance
+  still select the same address. Preserve the failed VM when needed and use
+  a distinct, preflighted IOC runner instance for an authorized fresh attempt.
 - A bake that fails after the build VM exists prints a cleanup command containing
   the same run ID. The unique image name is never reused, and a failed `.tmp`
   output is removed by the script trap.
 - An earlier image pair is never overwritten. Each bake creates a new image,
   manifest sidecar, and creation record only after validation succeeds.
 - `-k` keeps the build VM after a successful bake for debugging.
-- To restart truly clean, run the cleanup command the failed bake printed
-  (`IMAGE_WORKFLOW_RUN_ID=<run-id> bin/create_vm.bash -o <os> -n build -d
-  <IMAGE_DIR> -p lab -c` — the run ID selects the exact build VM), then
-  re-run the bake. Cleanup removes the build VM disk and its creation
-  record together; base images remain cached.
+- When removal is authorized, use the printed cleanup command with the
+  original OS, selected instance, image directory, prefix, run ID, and required
+  provider/authority options. The run ID identifies the exact build VM.
+  Cleanup removes its disk and disk creation record; base images remain cached.
+  A printed command grants no removal or retry authority.
 - The nfs_sim role is order-sensitive on a partially-applied VM; when
   a failure happened inside the `nfs_sim` operator of the
   `iocrunner-nfs` assembly, prefer the clean restart over a resume.
