@@ -232,12 +232,12 @@ provider's identity, and the authority for the normal publication stop.
 
 | Options | Required values |
 | --- | --- |
-| `--requester-runtime`, `--requester-launcher` | Runtime (`claude`, `codex`, or `agy`) and launcher (`personal`, `work`, or `plain`) |
+| `--requester-runtime`, `--requester-launcher` | Runtime (`claude`, `codex`, or `agy`) and launcher (`personal` or `work`) |
 | `--requester-session-id`, `--requester-display-name` | Requester session identity and its separate display name |
 | `--purpose`, `--request-ref` | Purpose and nonempty request reference |
 | `--valid-until` | Absolute UTC time in `YYYY-MM-DDTHH:MM:SSZ` form |
-| `--evidence` | `true` or `false` |
-| `--retention` | `keep_until_owner_removes` or `removable_after_finished` |
+| `--evidence` | `false` |
+| `--retention` | `removable_after_finished` |
 | `--identity-source` | Optional: `runtime-provenance` (default) or `owner-confirmed` |
 | `--provider-runtime`, `--provider-session-id`, `--provider-display-name` | Invoking provider's runtime, session identity, and display name |
 | `--authority` | `owner` for an owner-authorized publication stop; `requester_notice` requires an actual finished notice |

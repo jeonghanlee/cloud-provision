@@ -140,13 +140,13 @@ function print_usage {
     printf "<guest>.vmrecord.json and <guest>.events.jsonl beside its disk when\n"
     printf "the requester options are given; all of them are then required:\n"
     printf "  --requester-runtime <claude|codex|agy>\n"
-    printf "  --requester-launcher <personal|work|plain>\n"
+    printf "  --requester-launcher <personal|work>\n"
     printf "  --requester-session-id <unique session identity>\n"
     printf "  --requester-display-name <name shown in the session list>\n"
     printf "  --purpose <text>  --request-ref <reference>\n"
     printf "  --valid-until <UTC time, e.g. 2026-12-06T13:00:00Z>\n"
-    printf "  --evidence <true|false>\n"
-    printf "  --retention <keep_until_owner_removes|removable_after_finished>\n"
+    printf "  --evidence <false> (a disk is not kept as evidence)\n"
+    printf "  --retention <removable_after_finished>\n"
     printf "  --identity-source <runtime-provenance|owner-confirmed> (default runtime-provenance)\n"
     printf "The provider session that runs the command is named by:\n"
     printf "  --provider-runtime <claude|codex|agy>\n"
@@ -155,11 +155,15 @@ function print_usage {
     printf "  --authority <requester_notice|owner>  required with -S and -c on a guest\n"
     printf "                 that has a record, with the provider options: the basis of\n"
     printf "                 the shutdown or removal.\n"
-    printf "  --record-event <finished_notice|use_confirmed|valid_until_extended|\n"
-    printf "                 evidence_changed|owner_mapping_confirmed|route_confirmed>\n"
+    printf "  --record-event <finished_notice|reuse_extended|use_confirmed|\n"
+    printf "                 valid_until_extended|evidence_changed|\n"
+    printf "                 owner_mapping_confirmed|route_confirmed>\n"
     printf "                 Append one event for an existing record; needs the\n"
     printf "                 provider options and --event-ref <reference>.\n"
     printf "  --route <reply route, no secret>  required with --record-event route_confirmed.\n"
+    printf "  --reuse-test <text>  or  --reuse-until <UTC time, at most 7 days ahead>\n"
+    printf "                 on finished_notice: the stated reuse; --reuse-until alone on\n"
+    printf "                 reuse_extended, before the current reuse_until passes.\n"
     printf "\n"
     printf "Examples:\n"
     printf "  %s -o rocky8\n" "$(basename "$0")"
@@ -202,6 +206,8 @@ function parse_long_options {
             --event-ref)              target=REC_EVENT_REF ;;
             --authority)              target=REC_AUTHORITY ;;
             --route)                  target=REC_ROUTE ;;
+            --reuse-test)             target=REC_REUSE_TEST ;;
+            --reuse-until)            target=REC_REUSE_UNTIL ;;
             --record-event)           target=REC_EVENT; DO_RECORD_EVENT=true ;;
             *)
                 CLI_ARGS+=("$1")
@@ -260,6 +266,11 @@ if [[ "${DO_RECORD_EVENT}" == true ]] && \
    { [[ "${DO_CLEANUP}" == true ]] || [[ "${DO_STATUS}" == true ]] || [[ "${DO_STOP}" == true ]] \
      || [[ "${DO_FRESH}" == true ]] || [[ "${DO_REFRESH_HOST_KEY}" == true ]]; }; then
     printf "Error: --record-event cannot be combined with -c, -s, -S, -F, or -R.\n" >&2
+    exit 1
+fi
+
+if [[ "${DO_RECORD_EVENT}" != true ]] && [[ -n "${REC_REUSE_TEST+x}${REC_REUSE_UNTIL+x}" ]]; then
+    printf "Error: --reuse-test and --reuse-until are valid only with --record-event.\n" >&2
     exit 1
 fi
 

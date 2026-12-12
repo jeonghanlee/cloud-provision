@@ -28,12 +28,17 @@ declare -g REC_EVENT=""
 declare -g REC_EVENT_REF=""
 declare -g REC_AUTHORITY=""
 declare -g REC_ROUTE=""
+# Left unset until given, so an empty value on the command line is noticed.
+declare -g REC_REUSE_TEST
+declare -g REC_REUSE_UNTIL
 
 declare -gr VM_RECORD_RUNTIMES="claude codex agy"
-declare -gr VM_RECORD_LAUNCHERS="personal work plain"
-declare -gr VM_RECORD_RETENTIONS="keep_until_owner_removes removable_after_finished"
+declare -gr VM_RECORD_LAUNCHERS="personal work"
+declare -gr VM_RECORD_CREATE_EVIDENCE="false"
+declare -gr VM_RECORD_RETENTIONS="removable_after_finished"
 declare -gr VM_RECORD_IDENTITY_SOURCES="runtime-provenance owner-confirmed"
-declare -gr VM_RECORD_FREE_EVENTS="finished_notice use_confirmed valid_until_extended evidence_changed owner_mapping_confirmed route_confirmed"
+declare -gr VM_RECORD_FREE_EVENTS="finished_notice reuse_extended use_confirmed valid_until_extended evidence_changed owner_mapping_confirmed route_confirmed"
+declare -gr VM_RECORD_MAX_REUSE_DAYS=7
 declare -gr VM_RECORD_AUTHORITIES="requester_notice owner"
 declare -gr VM_RECORD_UTC_PATTERN='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
 
@@ -149,7 +154,8 @@ function vm_record_check_create {
             "${REC_VALID_UNTIL:-empty}" >&2
         return 1
     fi
-    vm_record_check_choice "--evidence" "${REC_EVIDENCE}" "true false" || return 1
+    vm_record_check_choice "--evidence" "${REC_EVIDENCE}" \
+        "${VM_RECORD_CREATE_EVIDENCE}" || return 1
     vm_record_check_choice "--retention" "${REC_RETENTION}" \
         "${VM_RECORD_RETENTIONS}" || return 1
     vm_record_check_choice "--identity-source" "${REC_IDENTITY_SOURCE}" \
@@ -380,6 +386,64 @@ function vm_record_lifecycle_event {
     fi
 }
 
+# Prints the reuse state of a guest from its events file, folded the way the
+# checker folds it: "test" for a stated reuse test, "until <UTC>" for a
+# probable reuse, nothing otherwise. A start clears it.
+function vm_record_reuse_state {
+    local events="$1"
+    local line
+    local state=""
+
+    [[ -f "${events}" && ! -L "${events}" ]] || return 0
+    while IFS= read -r line || [[ -n "${line:-}" ]]; do
+        [[ "${line}" =~ \"event\":\"([a-z_]+)\" ]] || continue
+        case "${BASH_REMATCH[1]}" in
+            created|started)
+                state=""
+                ;;
+            finished_notice)
+                state=""
+                if [[ "${line}" == *'"reuse_test":'* ]]; then
+                    state="test"
+                elif [[ "${line}" =~ \"reuse_until\":\"([^\"]*)\" ]]; then
+                    state="until ${BASH_REMATCH[1]}"
+                fi
+                ;;
+            reuse_extended)
+                if [[ "${state}" == until* && "${line}" =~ \"reuse_until\":\"([^\"]*)\" ]]; then
+                    state="until ${BASH_REMATCH[1]}"
+                fi
+                ;;
+        esac
+    done < "${events}"
+    printf "%s\n" "${state}"
+}
+
+# A reuse deadline is a real UTC time after now and at most
+# VM_RECORD_MAX_REUSE_DAYS days after the event line that carries it.
+function vm_record_check_reuse_until {
+    local value="$1"
+    local now
+    local limit
+
+    if ! vm_record_valid_utc "${value}"; then
+        printf "Error: --reuse-until must be a UTC time like 2026-12-06T13:00:00Z (got: %s)\n" \
+            "${value:-empty}" >&2
+        return 1
+    fi
+    now="$(vm_record_now)"
+    limit="$(date -u -d "${now} + ${VM_RECORD_MAX_REUSE_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)" || return 1
+    if [[ ! "${value}" > "${now}" ]]; then
+        printf "Error: --reuse-until must be after now (%s).\n" "${now}" >&2
+        return 1
+    fi
+    if [[ "${value}" > "${limit}" ]]; then
+        printf "Error: --reuse-until is more than %s days after now; the latest is %s.\n" \
+            "${VM_RECORD_MAX_REUSE_DAYS}" "${limit}" >&2
+        return 1
+    fi
+}
+
 # Appends a requester or owner event named on the command line. The
 # lifecycle events (created, started, shutdown, removed) come only from the
 # lifecycle commands.
@@ -389,6 +453,9 @@ function vm_record_free_event {
     local fixed
     local extra=""
     local j_route
+    local j_reuse
+    local reuse_state
+    local now
 
     fixed="$(vm_record_fixed_path "${image_dir}" "${guest}")"
     if ! vm_record_in_list "${REC_EVENT}" "${VM_RECORD_FREE_EVENTS}"; then
@@ -403,7 +470,46 @@ function vm_record_free_event {
     vm_record_check_provider || return 1
     vm_record_check_text "--event-ref" "${REC_EVENT_REF}" || return 1
 
+    if [[ "${REC_EVENT}" != "finished_notice" && "${REC_EVENT}" != "reuse_extended" ]] \
+        && [[ -n "${REC_REUSE_TEST+x}${REC_REUSE_UNTIL+x}" ]]; then
+        printf "Error: --reuse-test and --reuse-until belong to finished_notice and reuse_extended only.\n" >&2
+        return 1
+    fi
+
     case "${REC_EVENT}" in
+        finished_notice)
+            if [[ -n "${REC_REUSE_TEST+x}" && -n "${REC_REUSE_UNTIL+x}" ]]; then
+                printf "Error: give --reuse-test or --reuse-until, not both.\n" >&2
+                return 1
+            fi
+            if [[ -n "${REC_REUSE_TEST+x}" ]]; then
+                vm_record_check_text "--reuse-test" "${REC_REUSE_TEST}" || return 1
+                j_reuse="$(vm_record_json_string "${REC_REUSE_TEST}")" || return 1
+                extra="\"reuse_test\":${j_reuse}"
+            elif [[ -n "${REC_REUSE_UNTIL+x}" ]]; then
+                vm_record_check_reuse_until "${REC_REUSE_UNTIL}" || return 1
+                extra="\"reuse_until\":\"${REC_REUSE_UNTIL}\""
+            fi
+            ;;
+        reuse_extended)
+            if [[ -n "${REC_REUSE_TEST+x}" ]]; then
+                printf "Error: reuse_extended takes --reuse-until only.\n" >&2
+                return 1
+            fi
+            reuse_state="$(vm_record_reuse_state "$(vm_record_events_path "${image_dir}" "${guest}")")"
+            if [[ "${reuse_state}" != until\ * ]]; then
+                printf "Error: %s has no probable reuse (reuse_until) to extend.\n" "${guest}" >&2
+                return 1
+            fi
+            now="$(vm_record_now)"
+            if [[ ! "${now}" < "${reuse_state#until }" ]]; then
+                printf "Error: the reuse_until of %s (%s) has passed; it cannot be extended.\n" \
+                    "${guest}" "${reuse_state#until }" >&2
+                return 1
+            fi
+            vm_record_check_reuse_until "${REC_REUSE_UNTIL:-}" || return 1
+            extra="\"reuse_until\":\"${REC_REUSE_UNTIL:-}\""
+            ;;
         valid_until_extended)
             if ! vm_record_valid_utc "${REC_VALID_UNTIL}"; then
                 printf "Error: valid_until_extended needs --valid-until as a UTC time.\n" >&2

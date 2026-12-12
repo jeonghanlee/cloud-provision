@@ -164,7 +164,7 @@ function write_created_record {
         # shellcheck disable=SC1091
         source "${TOP}/bin/vm_record.bash"
         REC_REQ_RUNTIME="claude"
-        REC_REQ_LAUNCHER="plain"
+        REC_REQ_LAUNCHER="personal"
         REC_REQ_SESSION_ID="requester-session-0001"
         REC_REQ_DISPLAY="requester-name"
         REC_PURPOSE="check the record"
@@ -339,31 +339,134 @@ function case_rejections {
 
     reset_case
     rm -f -- "${IMAGES}/${GUEST}.qcow2" "${IMAGES}/${GUEST}.qcow2.creation-record"
-    run_create_vm -F --requester-runtime claude --requester-launcher plain \
+    run_create_vm -F --requester-runtime claude --requester-launcher personal \
         --requester-session-id s --requester-display-name d --purpose p --request-ref r \
         --valid-until "tomorrow" --evidence false --retention removable_after_finished \
         "${PROVIDER[@]}"
     expect_equal "a bad valid-until stops creation" "${CASE_RC}" "1"
     expect_contains "a bad valid-until is named" "${CASE_OUTPUT}" "--valid-until"
-    run_create_vm -F --requester-runtime claude --requester-launcher plain \
+    run_create_vm -F --requester-runtime claude --requester-launcher personal \
         --requester-session-id s --requester-display-name d --purpose p --request-ref r \
         --valid-until "2026-02-30T00:00:00Z" --evidence false --retention removable_after_finished \
         "${PROVIDER[@]}"
     expect_contains "a day that does not exist is refused" "${CASE_OUTPUT}" "--valid-until"
-    run_create_vm -F --requester-runtime claude --requester-launcher plain \
+    run_create_vm -F --requester-runtime claude --requester-launcher personal \
         --requester-session-id s --requester-display-name d --purpose p --request-ref r \
         --valid-until "2026-12-06T25:61:61Z" --evidence false --retention removable_after_finished \
         "${PROVIDER[@]}"
     expect_contains "an hour that does not exist is refused" "${CASE_OUTPUT}" "--valid-until"
-    run_create_vm -F --requester-runtime claude --requester-launcher plain \
+    run_create_vm -F --requester-runtime claude --requester-launcher personal \
         --requester-session-id s --requester-display-name d --purpose p --request-ref r \
         --valid-until "${FUTURE_VALID_UNTIL}" --evidence maybe \
         --retention removable_after_finished "${PROVIDER[@]}"
     expect_contains "a bad evidence value is named" "${CASE_OUTPUT}" "--evidence"
+    run_create_vm -F --requester-runtime claude --requester-launcher plain \
+        --requester-session-id s --requester-display-name d --purpose p --request-ref r \
+        --valid-until "${FUTURE_VALID_UNTIL}" --evidence false \
+        --retention removable_after_finished "${PROVIDER[@]}"
+    expect_contains "the retired plain launcher is refused" "${CASE_OUTPUT}" "--requester-launcher"
+    run_create_vm -F --requester-runtime claude --requester-launcher personal \
+        --requester-session-id s --requester-display-name d --purpose p --request-ref r \
+        --valid-until "${FUTURE_VALID_UNTIL}" --evidence true \
+        --retention removable_after_finished "${PROVIDER[@]}"
+    expect_contains "evidence true is refused for a new record" "${CASE_OUTPUT}" "--evidence"
+    run_create_vm -F --requester-runtime claude --requester-launcher personal \
+        --requester-session-id s --requester-display-name d --purpose p --request-ref r \
+        --valid-until "${FUTURE_VALID_UNTIL}" --evidence false \
+        --retention keep_until_owner_removes "${PROVIDER[@]}"
+    expect_contains "retention keep_until_owner_removes is refused for a new record" \
+        "${CASE_OUTPUT}" "--retention"
     run_create_vm -F --requester-runtime claude "${PROVIDER[@]}"
     expect_contains "a partial requester set is refused" "${CASE_OUTPUT}" "--requester-launcher"
     run_create_vm -F --requester-runtime
     expect_contains "a long option without a value is refused" "${CASE_OUTPUT}" "requires an argument"
+}
+
+# Writes a shut-off guest with a record, ready for a finished notice.
+function prepare_shut_off_guest {
+    reset_case
+    printf "running\n" > "${STATE_DIR}/state"
+    write_created_record "${FUTURE_VALID_UNTIL}"
+    run_create_vm -S "${PROVIDER[@]}" --event-ref "finished-0001" --authority requester_notice
+}
+
+function case_reuse {
+    local before
+
+    prepare_shut_off_guest
+    run_create_vm --record-event finished_notice --event-ref "n1" --reuse-test "run the case again" "${PROVIDER[@]}"
+    expect_equal "a finished notice with a reuse test succeeds" "${CASE_RC}" "0"
+    expect_contains "the reuse test is recorded" "$(tail -n 1 "${IMAGES}/${GUEST}.events.jsonl")" \
+        '"reuse_test":"run the case again"'
+    expect_equal "a reuse test keeps the guest retained" \
+        "$(VM_RECORD_NOW=2030-01-01T00:00:00Z checker_class)" "shut-off/retained"
+
+    prepare_shut_off_guest
+    run_create_vm --record-event finished_notice --event-ref "n1" --reuse-until 2026-12-08T10:00:00Z "${PROVIDER[@]}"
+    expect_equal "a finished notice with a reuse deadline succeeds" "${CASE_RC}" "0"
+    expect_contains "the reuse deadline is recorded" "$(tail -n 1 "${IMAGES}/${GUEST}.events.jsonl")" \
+        '"reuse_until":"2026-12-08T10:00:00Z"'
+    expect_equal "before the deadline the guest is retained" \
+        "$(VM_RECORD_NOW=2026-12-07T10:00:00Z checker_class)" "shut-off/retained"
+    expect_equal "after the deadline the guest is removable" \
+        "$(VM_RECORD_NOW=2026-12-09T10:00:00Z checker_class)" "shut-off/removable"
+
+    VM_RECORD_NOW=2026-12-07T10:00:00Z run_create_vm --record-event reuse_extended --event-ref "x1" \
+        --reuse-until 2026-12-12T10:00:00Z "${PROVIDER[@]}"
+    expect_equal "an extension before the deadline succeeds" "${CASE_RC}" "0"
+    expect_equal "the extension is recorded as reuse_extended" "$(last_event)" "reuse_extended"
+    expect_equal "after the old deadline the extended guest is retained" \
+        "$(VM_RECORD_NOW=2026-12-10T10:00:00Z checker_class)" "shut-off/retained"
+    expect_equal "after the new deadline the guest is removable" \
+        "$(VM_RECORD_NOW=2026-12-13T10:00:00Z checker_class)" "shut-off/removable"
+
+    before="$(< "${IMAGES}/${GUEST}.events.jsonl")"
+    VM_RECORD_NOW=2026-12-12T11:00:00Z run_create_vm --record-event reuse_extended --event-ref "x2" \
+        --reuse-until 2026-12-14T10:00:00Z "${PROVIDER[@]}"
+    expect_equal "an extension after the deadline is refused" "${CASE_RC}" "1"
+    expect_contains "the late extension is named" "${CASE_OUTPUT}" "has passed"
+    expect_equal "a late extension leaves the events file unchanged" \
+        "$(< "${IMAGES}/${GUEST}.events.jsonl")" "${before}"
+}
+
+function case_reuse_rejections {
+    local before
+
+    prepare_shut_off_guest
+    before="$(< "${IMAGES}/${GUEST}.events.jsonl")"
+    run_create_vm --record-event finished_notice --event-ref "n1" --reuse-until 2026-12-13T10:00:01Z "${PROVIDER[@]}"
+    expect_equal "a deadline one second over 7 days is refused" "${CASE_RC}" "1"
+    expect_contains "the 7 day limit is named" "${CASE_OUTPUT}" "more than 7 days"
+    run_create_vm --record-event finished_notice --event-ref "n1" --reuse-until 2026-12-06T10:00:00Z "${PROVIDER[@]}"
+    expect_equal "a deadline that is not after now is refused" "${CASE_RC}" "1"
+    run_create_vm --record-event finished_notice --event-ref "n1" --reuse-until tomorrow "${PROVIDER[@]}"
+    expect_contains "a bad deadline is named" "${CASE_OUTPUT}" "--reuse-until"
+    run_create_vm --record-event finished_notice --event-ref "n1" --reuse-test t \
+        --reuse-until 2026-12-08T10:00:00Z "${PROVIDER[@]}"
+    expect_equal "a reuse test and a deadline together are refused" "${CASE_RC}" "1"
+    run_create_vm --record-event use_confirmed --event-ref "u1" --reuse-test t "${PROVIDER[@]}"
+    expect_equal "a reuse option on another event is refused" "${CASE_RC}" "1"
+    run_create_vm --record-event reuse_extended --event-ref "x1" --reuse-until 2026-12-08T10:00:00Z "${PROVIDER[@]}"
+    expect_contains "an extension with no stated reuse is refused" "${CASE_OUTPUT}" "no probable reuse"
+    expect_equal "refused events leave the events file unchanged" \
+        "$(< "${IMAGES}/${GUEST}.events.jsonl")" "${before}"
+
+    run_create_vm --record-event finished_notice --event-ref "n2" --reuse-until 2026-12-13T10:00:00Z "${PROVIDER[@]}"
+    expect_equal "a deadline of exactly 7 days is accepted" "${CASE_RC}" "0"
+    run_create_vm --record-event reuse_extended --event-ref "x1" --reuse-test t "${PROVIDER[@]}"
+    expect_equal "an extension takes a deadline, not a reuse test" "${CASE_RC}" "1"
+    before="$(< "${IMAGES}/${GUEST}.events.jsonl")"
+    run_create_vm --record-event finished_notice --event-ref "n3" --reuse-test "" "${PROVIDER[@]}"
+    expect_equal "an empty reuse test is refused" "${CASE_RC}" "1"
+    run_create_vm --record-event finished_notice --event-ref "n3" --reuse-until "" "${PROVIDER[@]}"
+    expect_equal "an empty reuse deadline is refused" "${CASE_RC}" "1"
+    run_create_vm --record-event reuse_extended --event-ref "x1" "${PROVIDER[@]}"
+    expect_equal "an extension with no deadline is refused" "${CASE_RC}" "1"
+    run_create_vm -S "${PROVIDER[@]}" --event-ref "x1" --authority requester_notice --reuse-until 2026-12-08T10:00:00Z
+    expect_equal "a reuse option on a shutdown is refused" "${CASE_RC}" "1"
+    expect_contains "that refusal names the rule" "${CASE_OUTPUT}" "valid only with --record-event"
+    expect_equal "refused reuse options leave the events file unchanged" \
+        "$(< "${IMAGES}/${GUEST}.events.jsonl")" "${before}"
 }
 
 function case_name_reuse {
@@ -414,5 +517,7 @@ case_lifecycle
 case_removed
 case_lapsed
 case_rejections
+case_reuse
+case_reuse_rejections
 case_name_reuse
 print_summary

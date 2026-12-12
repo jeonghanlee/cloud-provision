@@ -1194,7 +1194,7 @@ function run_promotion_case {
             --purpose 'Verify retained bake record forwarding'
             --request-ref M3-forwarding-fixture
             --valid-until 2026-12-08T00:00:00Z
-            --evidence true --retention keep_until_owner_removes
+            --evidence false --retention removable_after_finished
             --provider-runtime codex --provider-session-id provider-fixture
             --provider-display-name 'Provider fixture'
         )
@@ -1900,7 +1900,7 @@ function assert_record_case {
         .request_ref == "M3-forwarding-fixture" and
         .purpose == "Verify retained bake record forwarding" and
         .valid_until == "2026-12-08T00:00:00Z" and
-        .evidence == true and .retention == "keep_until_owner_removes" and
+        .evidence == false and .retention == "removable_after_finished" and
         .identity_source == "runtime-provenance" and
         .created == {utc: "2026-12-07T00:00:00Z", by: {runtime: "codex",
                     session_id: "provider-fixture", display_name: "Provider fixture"}}
