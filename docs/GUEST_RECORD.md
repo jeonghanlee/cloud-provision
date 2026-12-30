@@ -43,7 +43,10 @@ created.
 | `--record-event <name>` with the provider options and `--event-ref` | One of `finished_notice` (optional `--reuse-test <text>` for a certain reuse, or `--reuse-until <UTC>` for a probable one, at most 7 days ahead), `reuse_extended` (needs `--reuse-until`, at most 7 days ahead; refused when the current `reuse_until` has passed or none exists), `use_confirmed`, `valid_until_extended` (needs `--valid-until`), `evidence_changed` (needs `--evidence`), `owner_mapping_confirmed`, `route_confirmed` (needs `--route`, a reply route with no secret) |
 
 `--authority` names the basis of a shutdown or removal: `requester_notice` (the
-requester's finished notice) or `owner` (the owner's instruction). For a guest
+requester's finished notice, or, on a `removed` event, a recreate request from
+that requester that the standing authorization in the skill's
+`references/vm-request-handling.md` covers without an owner decision) or `owner`
+(the owner's instruction). For a guest
 that has a record, `-S` and `-c` refuse a missing or other value, and missing
 provider options, before they touch the guest, because a `shutdown` or `removed` line
 without a valid `authority` makes the guest `invalid` in the checker.
